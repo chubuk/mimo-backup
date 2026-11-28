@@ -20,6 +20,9 @@ mimo-backup fix-nested [флаги] (fn) починка машин, восста
 mimo-backup secrets pack|unpack ...
 ```
 
+`list` дополнительно печатает версию mimo, на которой снят архив
+(`source.mimo_version`) — по ней видно, какую версию ставить на новой машине.
+
 ### backup
 | Флаг | Смысл |
 |---|---|
