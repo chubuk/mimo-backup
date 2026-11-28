@@ -97,7 +97,7 @@ type FileEntry struct {
 func New() *Manifest {
 	return &Manifest{
 		SchemaVersion: SchemaVersion,
-		Tool:          Tool{Name: "mimo-backup", Version: "1.1.0"},
+		Tool:          Tool{Name: "mimo-backup", Version: "1.2.0"},
 		CreatedAt:     time.Now().UTC(),
 		SecretPaths:   []string{},
 		RedactedPaths: []string{},
@@ -106,6 +106,11 @@ func New() *Manifest {
 			"home/.bashrc",
 			"home/.profile",
 			"home/.bash_profile",
+			// Machine-local mimo artifacts: the install is never archived, but
+			// older archives may carry it — restore skips these regardless.
+			"home/.mimocode",
+			"home/.cache/mimocode",
+			"home/.config/mimocode/node_modules",
 		},
 		Files: []FileEntry{},
 	}

@@ -21,7 +21,7 @@ import (
 )
 
 // version is stamped at build time via -ldflags "-X main.version=X.Y.Z".
-var version = "1.1.3"
+var version = "1.2.0"
 
 const (
 	exitOK       = 0

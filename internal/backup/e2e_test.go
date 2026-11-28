@@ -3,11 +3,13 @@ package backup
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -844,7 +846,6 @@ func TestFixNested(t *testing.T) {
 		".local/share/other.txt":            "keep",
 		".config/mimocode/mimocode.jsonc":   "{}",
 		".config/keepme/app.conf":           "KEEP",
-		".mimocode/bin/mimo":                "BIN",
 		"projects/alpha/main.go":            "package main",
 		"nvidia-install/x.txt":              "X",
 		"nvidia-install/other.txt":          "OTHER",
@@ -862,9 +863,20 @@ func TestFixNested(t *testing.T) {
 			t.Errorf("%s = %q, want %q", rel, b, content)
 		}
 	}
+	// The mimo installation is machine-local: fix-nested must leave the nested
+	// copy alone instead of overwriting the target's own install.
+	if _, err := os.Stat(filepath.Join(home, ".mimocode/bin/mimo")); !os.IsNotExist(err) {
+		t.Errorf(".mimocode/bin/mimo was moved into the installation")
+	}
+	if _, err := os.Stat(filepath.Join(home, "home", ".mimocode", "bin", "mimo")); err != nil {
+		t.Errorf("nested install should stay untouched: %v", err)
+	}
 	if _, err := os.Stat(filepath.Join(home, "home")); err == nil {
-		if ents, _ := os.ReadDir(filepath.Join(home, "home")); len(ents) > 0 {
-			t.Errorf("home/ still has entries: %v", ents)
+		ents, _ := os.ReadDir(filepath.Join(home, "home"))
+		for _, e := range ents {
+			if e.Name() != ".mimocode" {
+				t.Errorf("home/ still has entries: %v", e.Name())
+			}
 		}
 	}
 }
@@ -1038,5 +1050,285 @@ func TestEncryptRoundTrip(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(target2, "projects/alpha/main.go")); err != nil {
 		t.Fatalf("data missing: %v", err)
+	}
+}
+
+// buildLegacyArchive crafts an archive in the pre-1.2.0 layout (mimo install
+// and caches included) together with its sidecar manifest. Real tar entries
+// matter: a manifest-only fixture proves nothing, because skipped entries are
+// simply absent from the write set.
+func buildLegacyArchive(t *testing.T, dest string, files map[string]string) string {
+	t.Helper()
+	base := filepath.Join(dest, "mimo-backup-legacy-"+time.Now().Format("20060102-150405"))
+	f, err := os.Create(base + ".tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := archive.NewWriter(f, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := manifest.New()
+	now := time.Now().UTC()
+	m.CreatedAt = now
+	names := make([]string, 0, len(files))
+	for p := range files {
+		names = append(names, p)
+	}
+	sort.Strings(names)
+	for _, p := range names {
+		sha, err := w.AddBytes(p, []byte(files[p]), 0o644, now)
+		if err != nil {
+			t.Fatalf("add %s: %v", p, err)
+		}
+		m.Files = append(m.Files, manifest.FileEntry{
+			Path: p, Type: "file", Size: int64(len(files[p])),
+			SHA256: sha, Mode: "-rw-r--r--", MTime: now,
+		})
+		m.Totals.Files++
+		m.Totals.Bytes += int64(len(files[p]))
+	}
+	var buf bytes.Buffer
+	if err := m.Encode(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.AddBytes("manifest.json", buf.Bytes(), 0o644, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sidecar, err := os.Create(base + ".manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Encode(sidecar); err != nil {
+		t.Fatal(err)
+	}
+	if err := sidecar.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return base + ".tar.gz"
+}
+
+// noManifestPaths fails when any archived path matches one of the prefixes.
+func noManifestPaths(t *testing.T, m *manifest.Manifest, prefixes ...string) {
+	t.Helper()
+	for _, f := range m.Files {
+		for _, p := range prefixes {
+			if f.Path == p || strings.HasPrefix(f.Path, p+"/") {
+				t.Fatalf("machine-local path archived: %s", f.Path)
+			}
+		}
+	}
+}
+
+// The mimo installation, its cache and the config-side plugin node_modules must
+// never enter the archive; logs are dropped too.
+func TestMimoInstallNotArchived(t *testing.T) {
+	home := buildFakeHome(t)
+	write := func(rel, content string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".mimocode/node_modules/@mimo-ai/plugin/dist/index.js", "js")
+	write(".cache/mimocode/bin/rg", "RG")
+	write(".cache/mimocode/version", "21")
+	write(".config/mimocode/node_modules/@msgpackr-extract/x/node.node", "NODE")
+	write(".local/share/mimocode/log/session.log", "log line")
+
+	dest := t.TempDir()
+	m, _ := runBackup(t, home, dest, false, "")
+	noManifestPaths(t, m,
+		"home/.mimocode",
+		"home/.cache/mimocode",
+		"home/.config/mimocode/node_modules",
+		"home/.local/share/mimocode/log",
+	)
+	// Control: real data still archived.
+	found := false
+	for _, f := range m.Files {
+		if f.Path == "home/.local/share/mimocode/memory/MEMORY.md" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("control file missing from the archive")
+	}
+}
+
+// The incident: an old archive carries a stale mimo install. Restore must leave
+// the target's own installation untouched and journal no displaced install.
+func TestLegacyArchiveKeepsTargetInstall(t *testing.T) {
+	dest := t.TempDir()
+	src := buildLegacyArchive(t, dest, map[string]string{
+		"home/.local/share/mimocode/mimocode.db":      "DB-FROM-ARCHIVE",
+		"home/.mimocode/bin/mimo":                     "ARCHIVED-OLD-BINARY",
+		"home/.mimocode/node_modules/a/index.js":      "archived dep",
+		"home/.cache/mimocode/version":                "21",
+		"home/.config/mimocode/node_modules/x/y.node": "archived native",
+		"home/.config/mimocode/mimocode.jsonc":        `{"model": "from-archive"}`,
+	})
+
+	target := t.TempDir()
+	mine := map[string]string{
+		".mimocode/bin/mimo":                     "MY-WORKING-INSTALL",
+		".cache/mimocode/version":                "99",
+		".config/mimocode/node_modules/x/y.node": "MY-NATIVE",
+	}
+	for rel, content := range mine {
+		p := filepath.Join(target, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var logBuf bytes.Buffer
+	ro := restore.Options{
+		Src: src, Home: target, Force: true, SkipProcGate: true,
+		SkipSecrets: true, NoProgress: true,
+		Log: slog.New(slog.NewTextHandler(&logBuf, nil)),
+	}
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	for rel, want := range mine {
+		b, err := os.ReadFile(filepath.Join(target, rel))
+		if err != nil {
+			t.Fatalf("install file gone: %s (%v)", rel, err)
+		}
+		if string(b) != want {
+			t.Fatalf("%s = %q, want %q (install overwritten)", rel, b, want)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(target, ".local/share/mimocode/mimocode.db")); err != nil || string(b) != "DB-FROM-ARCHIVE" {
+		t.Fatalf("payload not restored: %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(target, ".config/mimocode/mimocode.jsonc")); err != nil || string(b) != `{"model": "from-archive"}` {
+		t.Fatalf("config not restored: %q %v", b, err)
+	}
+	if !strings.Contains(logBuf.String(), "машинно-зависимое") {
+		t.Fatalf("no machine-local skip report: %s", logBuf.String())
+	}
+
+	gens := filepath.Join(target, ".mimo-backup", "generations")
+	matches, _ := filepath.Glob(filepath.Join(gens, "*", "meta.json"))
+	if len(matches) != 1 {
+		t.Fatalf("generations: %v", matches)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta struct {
+		DisplacedRoots []string `json:"displaced_roots"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range meta.DisplacedRoots {
+		for _, bad := range []string{".mimocode", ".cache/mimocode", ".config/mimocode/node_modules"} {
+			if r == bad || strings.HasPrefix(r, bad+"/") {
+				t.Fatalf("machine-local root displaced: %s", r)
+			}
+		}
+	}
+}
+
+// A crafted entry name ("home/./...") cleans to the same target path, so skip
+// policy must be evaluated on the canonical name.
+func TestLegacyEntryDotSlashSkipped(t *testing.T) {
+	dest := t.TempDir()
+	src := buildLegacyArchive(t, dest, map[string]string{
+		"home/./.mimocode/bin/mimo": "ARCHIVED-OLD-BINARY",
+	})
+	target := t.TempDir()
+	p := filepath.Join(target, ".mimocode/bin/mimo")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("MY-WORKING-INSTALL"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ro := restore.Options{
+		Src: src, Home: target, Force: true, SkipProcGate: true,
+		SkipSecrets: true, NoProgress: true,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "MY-WORKING-INSTALL" {
+		t.Fatalf("install overwritten via ./ entry: %q", b)
+	}
+}
+
+// Secrets that live inside the install directory must not be written back.
+func TestLegacySecretsDoNotWriteIntoInstall(t *testing.T) {
+	dest := t.TempDir()
+	src := buildLegacyArchive(t, dest, map[string]string{
+		"home/.local/share/mimocode/mimocode.db": "DB",
+	})
+	secDir := t.TempDir()
+	sec := buildLegacyArchive(t, secDir, map[string]string{
+		"home/.mimocode/mimocode.json": "{\"apiKey\": \"sk-inside-install\"}",
+	})
+
+	target := t.TempDir()
+	var logBuf bytes.Buffer
+	ro := restore.Options{
+		Src: src, Home: target, Force: true, SkipProcGate: true,
+		Secrets: sec, NoProgress: true,
+		Log: slog.New(slog.NewTextHandler(&logBuf, nil)),
+	}
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, ".mimocode/mimocode.json")); !os.IsNotExist(err) {
+		t.Fatal("secret written into the mimo installation")
+	}
+	if !strings.Contains(logBuf.String(), "из установки mimo пропущены") {
+		t.Fatalf("no secrets skip report: %s", logBuf.String())
+	}
+}
+
+// --dry-run must still tell the user what would be skipped.
+func TestDryRunReportsMachineLocalSkips(t *testing.T) {
+	dest := t.TempDir()
+	src := buildLegacyArchive(t, dest, map[string]string{
+		"home/.mimocode/bin/mimo":                "ARCHIVED-OLD-BINARY",
+		"home/.local/share/mimocode/mimocode.db": "DB",
+	})
+	target := t.TempDir()
+	var logBuf bytes.Buffer
+	ro := restore.Options{
+		Src: src, Home: target, DryRun: true, Force: true, SkipProcGate: true,
+		SkipSecrets: true, NoProgress: true,
+		Log: slog.New(slog.NewTextHandler(&logBuf, nil)),
+	}
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("dry-run: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "машинно-зависимое") {
+		t.Fatalf("dry-run hid the skip report: %s", logBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(target, ".local/share/mimocode/mimocode.db")); !os.IsNotExist(err) {
+		t.Fatal("dry-run wrote files")
 	}
 }

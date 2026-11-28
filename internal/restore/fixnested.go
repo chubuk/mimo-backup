@@ -77,6 +77,11 @@ func FixNested(o FixNestedOptions) error {
 		dst := filepath.Join(home, name)
 
 		switch name {
+		case ".mimocode":
+			// The mimo installation is machine-local: the target's own install
+			// must win over the copy that came in the archive.
+			moved = append(moved, ".mimocode: оставлено (установка mimo не переносится)")
+			continue
 		case ".bashrc", ".profile", ".bash_profile":
 			// The restore skipped these; the original lives in .pre-restore-*.
 			msg, err := restoreRC(home, name, src, o)

@@ -4,6 +4,7 @@ package backup
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -188,6 +190,7 @@ func Run(o Options) error {
 	if hn, err := os.Hostname(); err == nil {
 		m.Source.Hostname = hn
 	}
+	m.Source.MimoVersion = mimoVersion(roots)
 	m.Totals.Skipped = skipped
 
 	o.Log.Info("снимок БД…")
@@ -336,7 +339,11 @@ func discover(roots env.Roots, o Options) ([]item, int, error) {
 	if err := os.MkdirAll(roots.Data, 0o755); err != nil {
 		return nil, 0, err
 	}
-	for _, r := range []string{roots.Data, roots.Config, roots.State, roots.Cache, roots.Install} {
+	// Machine-local mimo artifacts are deliberately absent: roots.Install
+	// (mimo binary + plugin node_modules) and roots.Cache (rg binary, model
+	// catalogue) belong to one host and one platform build; restoring them
+	// replaces a working install with a stale foreign one.
+	for _, r := range []string{roots.Data, roots.Config, roots.State} {
 		if _, err := os.Stat(r); os.IsNotExist(err) {
 			continue
 		}
@@ -413,6 +420,23 @@ func discover(roots env.Roots, o Options) ([]item, int, error) {
 	return items, skipped, nil
 }
 
+// mimoVersion asks the installed binary for its version so `list` can tell
+// the user which release the archive was taken on. Best effort: a missing or
+// unlaunchable binary simply leaves the field empty. The timeout matters —
+// this runs before the process gate, and a foreign or damaged binary must not
+// hang the backup.
+func mimoVersion(roots env.Roots) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, roots.MimoBinary(), "--version")
+	cmd.Env = append(os.Environ(), "HOME="+roots.Home)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // isTransient matches always-excluded paths.
 func isTransient(arch, name string) bool {
 	switch name {
@@ -429,6 +453,15 @@ func isTransient(arch, name string) bool {
 		return true
 	}
 	if strings.Contains(arch, "/storage/migration") {
+		return true
+	}
+	// MiMoCode logs are host-specific noise: useless on another machine.
+	if arch == "home/.local/share/mimocode/log" || strings.HasPrefix(arch, "home/.local/share/mimocode/log/") {
+		return true
+	}
+	// Plugin dependencies under the mimo config dir carry platform-specific
+	// native modules (msgpackr-extract) — the target machine installs its own.
+	if arch == "home/.config/mimocode/node_modules" || strings.HasPrefix(arch, "home/.config/mimocode/node_modules/") {
 		return true
 	}
 	return false

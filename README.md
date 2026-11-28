@@ -8,7 +8,8 @@ Linux-машинами через USB-архив. Один статически�
 
 ## Возможности
 
-- **Всё окружение**: сессии, память, планы, скиллы, конфиги, БД `mimocode.db`, все проекты `~/projects/*`, установка `~/.mimocode` (работа без сети)
+- **Всё окружение**: сессии, память, планы, скиллы, конфиги, БД `mimocode.db`, все проекты `~/projects/*`
+- **Установка mimo не переносится**: бинарник, кеш и плагинные `node_modules` привязаны к архитектуре и версии — на новой машине mimo ставится заново (архив от этого меньше и не ломает рабочую установку)
 - **Секреты отдельно**: `auth.json`, ключи, токены — в архиве секретов с опциональным паролем (Argon2id + AES-256-GCM)
 - **`--encrypt`**: весь архив в один зашифрованный контейнер `.mimosec` (данные + опись + секреты)
 - **Откат одной командой**: `mimo-backup rollback` возвращает систему как было до восстановления (дерево байт-в-байт)
@@ -22,17 +23,17 @@ Linux-машинами через USB-архив. Один статически�
 ### Linux (deb, amd64/arm64)
 
 ```bash
-sudo dpkg -i mimo-backup_1.1.3_amd64.deb
+sudo dpkg -i mimo-backup_1.2.0_amd64.deb
 ```
 
 ### macOS (pkg, Apple Silicon и Intel)
 
-Универсальный инсталлятор `mimo-backup-1.1.3-macos.pkg` из
+Универсальный инсталлятор `mimo-backup-1.2.0-macos.pkg` из
 [релиза](https://github.com/chubuk/mimo-backup/releases) — работает на
 Mac с чипами M1/M2/M3 (Apple Silicon) и на Intel:
 
 ```bash
-sudo installer -pkg mimo-backup-1.1.3-macos.pkg -target /
+sudo installer -pkg mimo-backup-1.2.0-macos.pkg -target /
 ```
 
 Либо просто положите бинарник в PATH: `mimo-backup-darwin-arm64`
@@ -40,8 +41,10 @@ sudo installer -pkg mimo-backup-1.1.3-macos.pkg -target /
 
 ### Из исходников (Linux и macOS)
 
+Нужен Go 1.26+ (см. `go.mod`), внешних зависимостей нет:
+
 ```bash
-go build -ldflags="-s -w -X main.version=1.1.3" -o ~/.local/bin/mimo-backup ./cmd/mimo-backup
+go build -ldflags="-s -w -X main.version=1.2.0" -o ~/.local/bin/mimo-backup ./cmd/mimo-backup
 ```
 
 ## Быстрый старт
@@ -54,10 +57,16 @@ mimo-backup
 mimo-backup backup --dest /media/chubuk/USB
 #   → mimo-backup-chubuk-20261116-171203.tar.gz
 
-# на новой машине:
+# на новой машине: СНАЧАЛА поставьте mimo (установка в архив не входит)
+#   затем:
 mimo-backup restore --src /media/chubuk/USB/mimo-backup-*.tar.gz
 # затем: mimo → /login  (или восстановите секреты сразу)
 ```
+
+> **Важно:** установка mimo (`~/.mimocode`), её кеш (`~/.cache/mimocode`) и
+> плагинные `node_modules` в архив не попадают и не восстанавливаются. Старые
+> архивы (≤1.1.1) их содержат — restore такие записи пропускает, рабочая
+> установка на машине остаётся нетронутой.
 
 ## Команды
 

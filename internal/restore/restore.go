@@ -162,6 +162,10 @@ func List(o Options) error {
 	if len(m.Torn) > 0 {
 		fmt.Printf("Torn (усечённые при бэкапе): %d\n", len(m.Torn))
 	}
+	if m.Source.MimoVersion != "" {
+		fmt.Printf("MiMo: %s (установка в архив не входит — на новой машине поставьте не старше)\n",
+			sanitizeForPrint(m.Source.MimoVersion))
+	}
 	return nil
 }
 
@@ -216,9 +220,11 @@ func Restore(o Options) error {
 	}
 
 	if o.DryRun {
+		reportMachineLocalSkips(o, m)
 		o.Log.Info("dry-run: восстановление пропущено", "files", len(m.Files))
 		return nil
 	}
+	reportMachineLocalSkips(o, m)
 
 	// Secrets artifact + passphrase are resolved BEFORE extraction so the
 	// password is asked up front (not after a long unpack).
@@ -444,8 +450,10 @@ func extract(o Options, m *manifest.Manifest, g *gens.Generation, verifyOnly boo
 		if err2 != nil {
 			return fmt.Errorf("%w: %v", ErrVerify, err2)
 		}
-		// Restore-skip policy applies only to real restores; verify checks everything.
-		if !verifyOnly && skipEntry(hdr.Name, m, o) {
+		// Restore-skip policy applies only to real restores; verify checks
+		// everything. Policy is evaluated on the canonical name, not the raw
+		// tar entry: "home/./x" cleans to "x" on extraction.
+		if !verifyOnly && skipEntry(archiveName(rel), m, o) {
 			continue
 		}
 		seen[hdr.Name] = true
@@ -532,12 +540,21 @@ func extract(o Options, m *manifest.Manifest, g *gens.Generation, verifyOnly boo
 	}
 
 	// Manifest completeness: every entry must have been seen.
-	// Entries intentionally skipped by restore policy don't count as missing.
+	// Entries intentionally skipped by restore policy don't count as missing,
+	// and the policy is evaluated on the canonical name (see extract).
 	var missing []string
 	for _, e := range m.Files {
-		if !seen[e.Path] && !skipEntry(e.Path, m, o) {
-			missing = append(missing, e.Path)
+		if seen[e.Path] {
+			continue
 		}
+		name := e.Path
+		if rel, relErr := archive.HomeRel(name); relErr == nil {
+			name = archiveName(rel)
+		}
+		if skipEntry(name, m, o) {
+			continue
+		}
+		missing = append(missing, e.Path)
 	}
 	if len(missing) > 0 {
 		err = fmt.Errorf("%w: в архиве отсутствуют файлы манифеста: %s…", ErrVerify, strings.Join(firstN(missing, 5), ", "))
@@ -628,7 +645,92 @@ func skipEntry(name string, m *manifest.Manifest, o Options) bool {
 			}
 		}
 	}
+	// The source host's mimo installation and caches are never restored: the
+	// binary is pinned to one platform build and would replace a working
+	// install on the target machine.
+	if isMachineLocal(name) {
+		return true
+	}
 	return false
+}
+
+// machineLocalRoots are archive prefixes that belong to the machine, not to
+// the user's data: the mimo installation (binary + plugin deps), its cache
+// (ripgrep, model catalogue) and the config-side plugin node_modules (native
+// addons built for the source platform).
+var machineLocalRoots = []string{
+	"home/.mimocode",
+	"home/.cache/mimocode",
+	"home/.config/mimocode/node_modules",
+}
+
+// isMachineLocal reports whether an archived path is machine-local.
+func isMachineLocal(name string) bool {
+	for _, p := range machineLocalRoots {
+		if name == p || strings.HasPrefix(name, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// archiveName rebuilds the canonical archive path from a cleaned home-relative
+// name. Policy checks must use it: an entry called "home/./.mimocode/bin/mimo"
+// cleans to ".mimocode/bin/mimo" on extraction, so matching the raw tar name
+// would let it slip into the installation.
+func archiveName(rel string) string {
+	return archive.HomePrefix + rel
+}
+
+// machineLocalStats counts archived entries belonging to the source machine.
+func machineLocalStats(m *manifest.Manifest) (count int, bytes int64) {
+	seen := map[string]bool{}
+	for _, e := range m.Files {
+		if seen[e.Path] || !isMachineLocal(e.Path) {
+			continue
+		}
+		seen[e.Path] = true
+		count++
+		if e.Type == "file" {
+			bytes += e.Size
+		}
+	}
+	for _, p := range m.SecretPaths {
+		if seen[p] || !isMachineLocal(p) {
+			continue
+		}
+		seen[p] = true
+		count++
+	}
+	return count, bytes
+}
+
+// reportMachineLocalSkips surfaces skipped machine-local entries so the
+// restore never silently drops parts of the archive.
+func reportMachineLocalSkips(o Options, m *manifest.Manifest) {
+	count, bytes := machineLocalStats(m)
+	if count == 0 {
+		return
+	}
+	var examples []string
+	for _, e := range m.Files {
+		if isMachineLocal(e.Path) {
+			examples = append(examples, e.Path)
+		}
+	}
+	o.Log.Info("пропущено машинно-зависимое: установка mimo, кеш и плагинные node_modules (на новой машине ставятся заново)",
+		"entries", count, "bytes", bytes, "examples", firstN(examples, 3))
+}
+
+// sanitizeForPrint strips control characters from strings that come out of an
+// archive manifest taken on an untrusted machine.
+func sanitizeForPrint(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // readSidecar loads the authoritative sidecar manifest.
@@ -712,7 +814,9 @@ func writeSet(m *manifest.Manifest, o Options) (leaves, dirs, skips []string) {
 		if err != nil || rel == "." {
 			return
 		}
-		if skipEntry(p, m, o) {
+		// Policy sees the canonical name: manifest paths from an old archive may
+		// carry "./" segments that clean away on extraction.
+		if skipEntry(archiveName(rel), m, o) {
 			skips = append(skips, rel)
 			return
 		}
@@ -959,6 +1063,7 @@ func restoreSecrets(o Options, m *manifest.Manifest, g *gens.Generation, secPath
 		defer journal.Close()
 	}
 	rec := &dirRecorder{journal: journal, base: o.Home, seen: map[string]bool{}}
+	machineLocal := 0
 
 	for {
 		hdr, err := tr.Next()
@@ -976,6 +1081,12 @@ func restoreSecrets(o Options, m *manifest.Manifest, g *gens.Generation, secPath
 			return fmt.Errorf("secrets: %v", err)
 		}
 		if rel == "." {
+			continue
+		}
+		// A secret living inside the source host's mimo installation must not
+		// be written back: the installation is machine-local (see skipEntry).
+		if isMachineLocal(archiveName(rel)) {
+			machineLocal++
 			continue
 		}
 		full, err := archive.SafeJoin(o.Home, rel)
@@ -1010,6 +1121,9 @@ func restoreSecrets(o Options, m *manifest.Manifest, g *gens.Generation, secPath
 				return err
 			}
 		}
+	}
+	if machineLocal > 0 {
+		o.Log.Info("секреты из установки mimo пропущены (машинно-зависимое)", "entries", machineLocal)
 	}
 	o.Log.Info("секреты восстановлены", "from", secPath)
 	return nil
@@ -1056,7 +1170,20 @@ func verifySecrets(o Options, m *manifest.Manifest) error {
 func postRestore(o Options, m *manifest.Manifest, g *gens.Generation) {
 	o.Log.Info("восстановление завершено", "files", m.Totals.Files, "generation", g.ID())
 	o.Log.Info("откат: mimo-backup rollback  (поколение " + g.ID() + ")")
-	o.Log.Info("добавьте в ~/.bashrc: export PATH=" + filepath.Join(o.Home, ".mimocode/bin") + ":$PATH")
+	if _, err := os.Stat(filepath.Join(o.Home, ".mimocode", "bin", "mimo")); err != nil {
+		o.Log.Warn("mimo не установлен на этой машине — установите его, затем запустите mimo")
+	} else {
+		o.Log.Info("добавьте в ~/.bashrc: export PATH=" + filepath.Join(o.Home, ".mimocode/bin") + ":$PATH")
+	}
+	if m.Source.MimoVersion != "" {
+		o.Log.Info("архив снят на mimo " + sanitizeForPrint(m.Source.MimoVersion) + " — целевая установка не должна быть старше")
+	}
+	if count, _ := machineLocalStats(m); count > 0 {
+		o.Log.Info("итог восстановления",
+			"total", m.Totals.Files,
+			"restored", m.Totals.Files-count,
+			"machine_local_skipped", count)
+	}
 	if m.DB.Method == "vacuum-into" {
 		o.Log.Info("БД: снапшот vacuum-into (wal/shm не требуются)")
 	}
