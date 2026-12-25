@@ -2,21 +2,21 @@ name: macos-pkg
 
 # Builds a universal (arm64 + amd64) macOS installer package on a macOS
 # runner (pkgbuild is macOS-only) and uploads it to a GitHub release.
-# Trigger: manual dispatch, or push of a `pkg-*` tag (e.g. `pkg-1.0.0`).
+#
+# macOS releases are PAUSED (2026-12-25): the automatic `pkg-*` tag trigger
+# is removed until macOS runner availability improves. To build manually:
+# Actions → macos-pkg → Run workflow (tag=vX.Y.Z, version=X.Y.Z).
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: Release tag to upload the .pkg to
         required: true
-        default: v1.3.0
+        default: v1.3.1
       version:
         description: Version stamped into the binary and package
         required: true
-        default: 1.3.0
-  push:
-    tags:
-      - "pkg-*"
+        default: 1.3.1
 
 env:
   RELEASE_TAG: ${{ inputs.tag }}

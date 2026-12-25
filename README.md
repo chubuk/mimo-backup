@@ -32,12 +32,14 @@ sudo dpkg -i mimo-backup_1.3.1_amd64.deb
 
 ### macOS (pkg, Apple Silicon и Intel)
 
-Универсальный инсталлятор `mimo-backup-1.3.1-macos.pkg` из
-[релиза](https://github.com/chubuk/mimo-backup/releases) — работает на
-Mac с чипами M1/M2/M3 (Apple Silicon) и на Intel:
+> **Сборка под macOS временно приостановлена** — свежий `.pkg` не выпускается.
+> Последний доступный: `mimo-backup-1.3.0-macos.pkg` из
+> [релиза v1.3.0](https://github.com/chubuk/mimo-backup/releases/tag/v1.3.0)
+> (универсальный: Apple Silicon и Intel). Либо поставьте из исходников (ниже) —
+> для macOS всё работает, пакет просто не собирается в CI.
 
 ```bash
-sudo installer -pkg mimo-backup-1.3.1-macos.pkg -target /
+sudo installer -pkg mimo-backup-1.3.0-macos.pkg -target /
 ```
 
 Либо просто положите бинарник в PATH: `mimo-backup-darwin-arm64`
