@@ -29,6 +29,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # deb-* and v* tags both trigger this workflow: two concurrent runs would
+    # race uploading the same assets to the same release — serialize them.
+    concurrency:
+      group: linux-deb-release
+      cancel-in-progress: false
     steps:
       # Pin by SHA: the workflow holds contents: write and uploads releases.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
