@@ -160,6 +160,9 @@ func Verify(o Options) error {
 
 // List prints a manifest summary.
 func List(o Options) error {
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
 	if sourceEncrypted(o.Src) && o.Passphrase == "" {
 		if o.AskPassphrase == nil {
 			return fmt.Errorf("%w: контейнер зашифрован, ввод пароля недоступен", ErrPass)

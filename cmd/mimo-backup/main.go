@@ -21,7 +21,7 @@ import (
 )
 
 // version is stamped at build time via -ldflags "-X main.version=X.Y.Z".
-var version = "1.3.0"
+var version = "1.3.1"
 
 const (
 	exitOK       = 0
@@ -121,7 +121,7 @@ func run(args []string) int {
 	case "verify":
 		return cmdVerify(rest, log, noProg)
 	case "list":
-		return cmdList(rest)
+		return cmdList(rest, log)
 	case "secrets":
 		return cmdSecrets(rest, log, *yes)
 	case "rollback":
@@ -459,7 +459,7 @@ func cmdVerify(args []string, log *slog.Logger, noProg bool) int {
 	return mapErr(err, log)
 }
 
-func cmdList(args []string) int {
+func cmdList(args []string, log *slog.Logger) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	src := fs.String("src", "", "архив")
 	passFile := fs.String("passphrase-file", "", "файл с паролем (для .mimosec)")
@@ -471,7 +471,7 @@ func cmdList(args []string) int {
 		return exitUsage
 	}
 	u := ui.New()
-	o := restore.Options{Src: *src}
+	o := restore.Options{Src: *src, Log: log}
 	o.AskPassphrase = func(bool) (string, error) {
 		if *passFile != "" {
 			return readPassFile(*passFile)
@@ -481,11 +481,7 @@ func cmdList(args []string) int {
 		}
 		return u.ReadPasswordOnce()
 	}
-	if err := restore.List(o); err != nil {
-		fmt.Fprintln(os.Stderr, "ошибка:", err)
-		return exitError
-	}
-	return exitOK
+	return mapErr(restore.List(o), log)
 }
 
 func cmdSecrets(args []string, log *slog.Logger, yes bool) int {
@@ -926,6 +922,12 @@ func wizardRollback(u *ui.UI, log *slog.Logger) int {
 	if err != nil || g == nil {
 		log.Error("нет восстановлений для отката")
 		return exitNoGen
+	}
+	if g.Meta.Pruned {
+		// PruneDisplaced removed this generation's insurance copy: offering
+		// the rollback would only end in the honest refusal below.
+		log.Warn(fmt.Sprintf("поколение %s прорежено (displaced удалён) — откат невозможен", g.Meta.ID))
+		return exitOK
 	}
 	entries, _ := g.Extracted()
 	fmt.Fprintf(os.Stderr, "\nПоколение %s (%s)\nИсточник: %s\nБудут удалены %d записей восстановления, отодвинутые пути вернутся на место.\n",

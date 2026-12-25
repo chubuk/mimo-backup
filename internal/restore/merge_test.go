@@ -1,6 +1,8 @@
 package restore
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -89,5 +91,20 @@ func TestIsDBSnapshot(t *testing.T) {
 	m := &manifest.Manifest{DB: manifest.DB{ArchivePath: "home/custom/db.sqlite"}}
 	if !isDBSnapshot(m, "home/custom/db.sqlite") {
 		t.Fatal("manifest ArchivePath not detected")
+	}
+}
+
+// Regression (1.3.0 merge): List with a nil Log must not panic when
+// resolveManifest logs the two-pass note — callers without a logger (old
+// cmdList) reached a nil slog.Logger. Guard added in List.
+func TestListNilLogNoPanic(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "plain.tar.gz")
+	if err := os.WriteFile(src, []byte("not an archive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := List(Options{Src: src}) // nil Log on purpose
+	if err == nil {
+		t.Fatal("expected an error for a non-archive source")
 	}
 }
