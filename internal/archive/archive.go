@@ -311,7 +311,8 @@ func CreatePartial(final string) (*PartialFile, error) {
 
 func (p *PartialFile) Write(b []byte) (int, error) { return p.f.Write(b) }
 
-// Commit fsyncs and renames the partial file to its final name.
+// Commit fsyncs and renames the partial file to its final name, then syncs
+// the containing directory so the rename survives a crash of the machine.
 func (p *PartialFile) Commit() error {
 	if p.done {
 		return fmt.Errorf("already committed")
@@ -324,6 +325,10 @@ func (p *PartialFile) Commit() error {
 	}
 	if err := os.Rename(p.final+".partial", p.final); err != nil {
 		return fmt.Errorf("rename: %w", err)
+	}
+	if d, err := os.Open(filepath.Dir(p.final)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	p.done = true
 	return nil

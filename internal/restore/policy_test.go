@@ -14,6 +14,10 @@ func TestIsMachineLocalBoundaries(t *testing.T) {
 		"home/.cache/mimocode",
 		"home/.cache/mimocode/bin/rg",
 		"home/.config/mimocode/node_modules/x/y.node",
+		// Project-level plugin deps are machine-local too (Q-4): native
+		// modules built for the source platform break plugins on the target.
+		"home/projects/alpha/.mimocode/node_modules/x/y.node",
+		"home/projects/alpha/.mimocode/node_modules",
 	}
 	for _, p := range machine {
 		if !isMachineLocal(p) {
@@ -26,6 +30,8 @@ func TestIsMachineLocalBoundaries(t *testing.T) {
 		"home/.config/mimocode/mimocode.jsonc",   // config itself is user data
 		"home/.config/mimocode/node_modules2/x",  // prefix boundary
 		"home/projects/alpha/.mimocode/settings", // project-local config
+		"home/projects/alpha/.mimocode/plans/x",  // project-local data
+		"home/projects/alpha/.mimocode/skills",   // project-local data
 		"home/.local/share/mimocode/mimocode.db",
 	}
 	for _, p := range user {

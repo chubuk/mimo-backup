@@ -21,7 +21,7 @@ import (
 )
 
 // version is stamped at build time via -ldflags "-X main.version=X.Y.Z".
-var version = "1.2.0"
+var version = "1.3.0"
 
 const (
 	exitOK       = 0
@@ -293,6 +293,11 @@ func cmdRestore(args []string, log *slog.Logger, yes bool, noProg bool) int {
 	skipSecrets := fs.Bool("skip-secrets", false, "не восстанавливать секреты")
 	home := fs.String("home", os.Getenv("HOME"), "целевой домашний каталог")
 	force := fs.Bool("force", false, "заменить существующее (сafety-копией)")
+	merge := fs.Bool("merge", false, "сливать с существующими данными (ничего не удаляется)")
+	onConflict := fs.String("on-conflict", "", "политика конфликтов при --merge: newer|archive|target|ask")
+	dbPolicies := stringList{}
+	fs.Var(&dbPolicies, "db-policy", "политика таблицы БД: table=theirs-wins|ours-wins|report-only (повторяемо)")
+	noDBMerge := fs.Bool("no-db-merge", false, "не сливать mimocode.db (только файлы)")
 	passFile := fs.String("passphrase-file", "", "файл с паролем")
 	noPass := fs.Bool("no-passphrase", false, "секреты без пароля")
 	keepID := fs.Bool("keep-installation-id", false, "восстановить installation_id")
@@ -306,6 +311,25 @@ func cmdRestore(args []string, log *slog.Logger, yes bool, noProg bool) int {
 	}
 	noProg = noProg || *subNoProg
 	yes = yes || *subYes
+	if *onConflict != "" {
+		if err := restore.ValidatePolicy(*onConflict); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return exitUsage
+		}
+	}
+	dbPol := map[string]string{}
+	for _, kv := range dbPolicies {
+		table, pol, ok := strings.Cut(kv, "=")
+		if !ok || table == "" {
+			fmt.Fprintf(os.Stderr, "--db-policy: ожидается table=политика, получено %q\n", kv)
+			return exitUsage
+		}
+		if err := restore.ValidateDBPolicy(pol); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return exitUsage
+		}
+		dbPol[table] = pol
+	}
 	if *src == "" {
 		fmt.Fprintln(os.Stderr, "--src обязателен")
 		return exitUsage
@@ -324,6 +348,45 @@ func cmdRestore(args []string, log *slog.Logger, yes bool, noProg bool) int {
 		Home: *home, Force: *force, KeepInstID: *keepID, RestoreRC: *restoreRC,
 		DryRun: *dryRun, StopMimo: *stopMimo, Yes: yes, Log: log, SkipProcGate: skipGate,
 		NoProgress: noProg,
+		Merge:      *merge, OnConflict: *onConflict,
+		DBPolicies: dbPol, NoDBMerge: *noDBMerge,
+	}
+	if interactive {
+		o.ChooseMode = func(conflicts []string) (string, error) {
+			fmt.Fprintf(os.Stderr, "\nНа машине уже есть данные: %s\n", strings.Join(conflicts, ", "))
+			idx, err := u.Choose("Как восстанавливать?", []string{
+				"Слить (merge) — ничего не удаляется, конфликты по политике",
+				"Заменить целиком (текущее уйдёт в displaced, вернётся откатом)",
+				"Отмена",
+			}, 0)
+			if err != nil {
+				return "", err
+			}
+			switch idx {
+			case 0:
+				return "merge", nil
+			case 1:
+				ok, err := u.Confirm("Заменить корни целиком? Локальные правки уедут в displaced.", false)
+				if err != nil || !ok {
+					return "abort", err
+				}
+				return "replace", nil
+			}
+			return "abort", nil
+		}
+		o.AskConflict = func(path string) (string, error) {
+			idx, err := u.Choose("Конфликт: "+path, []string{
+				"Взять версию из архива",
+				"Оставить локальную версию",
+				"Для всех остальных — из архива",
+				"Для всех остальных — локальная",
+				"Отмена",
+			}, 0)
+			if err != nil {
+				return "", err
+			}
+			return []string{"archive", "target", "archive-all", "target-all", "abort"}[idx], nil
+		}
 	}
 	o.ConfirmStopMimo = func() (bool, error) {
 		if !interactive {
@@ -463,12 +526,16 @@ func cmdSecretsPack(args []string, log *slog.Logger, yes bool) int {
 		p, err := readPassFile(*passFile)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "ошибка:", err)
-			return exitError
+			return exitUsage
 		}
 		passphrase = p
 	} else if !yes {
 		u := ui.New()
 		p, err := u.ReadPasswordNew()
+		if errors.Is(err, ui.ErrInputEnded) {
+			log.Info("отменено")
+			return exitOK
+		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "ошибка:", err)
 			return exitError
@@ -508,12 +575,16 @@ func cmdSecretsUnpack(args []string, log *slog.Logger, yes bool) int {
 			p, err := readPassFile(*passFile)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "ошибка:", err)
-				return exitPass
+				return exitUsage
 			}
 			passphrase = p
 		} else {
 			u := ui.New()
 			p, err := u.ReadPasswordOnce()
+			if errors.Is(err, ui.ErrInputEnded) {
+				log.Info("отменено")
+				return exitOK
+			}
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "ошибка:", err)
 				return exitPass
@@ -613,6 +684,12 @@ func cmdCleanup(args []string, log *slog.Logger, yes bool) int {
 		return exitUsage
 	}
 	yes = yes || *subYes
+	// The real removal mutates the store: hold the lock like restore/rollback.
+	release, err := gens.LockStore(*home)
+	if err != nil {
+		return mapErr(err, log)
+	}
+	defer release()
 	store, err := gens.Open(*home)
 	if err != nil {
 		log.Error(err.Error())
@@ -680,7 +757,8 @@ func mapErr(err error, log *slog.Logger) int {
 	}
 	switch {
 	case errors.Is(err, ui.ErrInputEnded):
-		fmt.Fprintln(os.Stderr, err.Error())
+		// A closed stdin mid-prompt is an abort, not a failure (SPEC §1: 0).
+		log.Info(err.Error())
 		return exitOK
 	case errors.Is(err, restore.ErrMimoLive):
 		log.Error(err.Error())
@@ -691,12 +769,26 @@ func mapErr(err error, log *slog.Logger) int {
 	case errors.Is(err, restore.ErrPass), errors.Is(err, secbox.ErrAuth):
 		log.Error(err.Error())
 		return exitPass
+	case errors.Is(err, secbox.ErrFormat):
+		// Damaged/truncated container or cost bomb: SPEC §1 requires 5,
+		// not a generic error.
+		log.Error(err.Error())
+		return exitPass
 	case errors.Is(err, restore.ErrNoGeneration):
 		log.Error(err.Error())
 		return exitNoGen
+	case errors.Is(err, restore.ErrPruned):
+		log.Error(err.Error())
+		return exitConflict
 	case errors.Is(err, restore.ErrConflict):
 		log.Error(err.Error())
 		return exitConflict
+	case errors.Is(err, gens.ErrStoreLocked):
+		log.Error(err.Error())
+		return exitError
+	case errors.Is(err, errPassFile):
+		log.Error(err.Error())
+		return exitUsage
 	case errors.Is(err, secbox.ErrPassword):
 		log.Error(err.Error())
 		return exitUsage
@@ -717,17 +809,21 @@ func askExit(log *slog.Logger, err error) int {
 	return exitUsage
 }
 
+// errPassFile marks failures to read --passphrase-file: SPEC §1 maps them
+// to exit 1 (usage), not to container or IO error codes.
+var errPassFile = errors.New("passphrase file недоступен")
+
 func readPassFile(path string) (string, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %s: %v", errPassFile, path, err)
 	}
 	if fi.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("%s: слишком широкие права %o (нужны 600)", path, fi.Mode().Perm())
+		return "", fmt.Errorf("%w: %s: слишком широкие права %o (нужны 600)", errPassFile, path, fi.Mode().Perm())
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %s: %v", errPassFile, path, err)
 	}
 	return secbox.NormalizePassphrase(b)
 }
@@ -737,13 +833,11 @@ type stringList []string
 func (s *stringList) String() string     { return strings.Join(*s, ",") }
 func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
 
-// isTerminal reports whether f is a terminal (simple poll-based check).
+// isTerminal reports whether f is an interactive terminal. Delegates to the
+// termios probe: /dev/null is a character device but not a terminal, and
+// treating it as one hangs scripted runs on prompts.
 func isTerminal(f *os.File) bool {
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeCharDevice != 0
+	return ui.IsTerminal(f)
 }
 
 // wizard is the zero-argument interactive flow.
@@ -846,20 +940,29 @@ func wizardRollback(u *ui.UI, log *slog.Logger) int {
 
 func wizardBackup(u *ui.UI, log *slog.Logger) int {
 	dest, err := u.Ask("Куда писать архив (каталог USB)", "")
-	if err != nil {
-		return askExit(log, err)
+	if errors.Is(err, ui.ErrInputEnded) {
+		log.Info("отменено")
+		return exitOK
 	}
-	if dest == "" {
+	if err != nil || dest == "" {
 		log.Error("каталог назначения не указан")
 		return exitUsage
 	}
 
 	// 1) Secrets, 2) whole-archive encryption, 3) secrets-only password.
 	withSecrets, err := u.Confirm("Сохранять секреты (auth.json, ключи, токены)?", true)
+	if errors.Is(err, ui.ErrInputEnded) {
+		log.Info("отменено")
+		return exitOK
+	}
 	if err != nil {
 		return askExit(log, err)
 	}
 	encryptAll, err := u.Confirm("Зашифровать весь архив паролем? (один контейнер .mimosec)", true)
+	if errors.Is(err, ui.ErrInputEnded) {
+		log.Info("отменено")
+		return exitOK
+	}
 	if err != nil {
 		return askExit(log, err)
 	}
@@ -867,16 +970,28 @@ func wizardBackup(u *ui.UI, log *slog.Logger) int {
 	if encryptAll {
 		fmt.Fprintln(os.Stderr, "Пароль для всего архива (при распаковке спросится в начале):")
 		passphrase, err = u.ReadPasswordNew()
+		if errors.Is(err, ui.ErrInputEnded) {
+			log.Info("отменено")
+			return exitOK
+		}
 		if err != nil {
 			return askExit(log, err)
 		}
 	} else if withSecrets {
 		encryptSecrets, err := u.Confirm("Защитить паролем только секреты?", true)
+		if errors.Is(err, ui.ErrInputEnded) {
+			log.Info("отменено")
+			return exitOK
+		}
 		if err != nil {
 			return askExit(log, err)
 		}
 		if encryptSecrets {
 			passphrase, err = u.ReadPasswordNew()
+			if errors.Is(err, ui.ErrInputEnded) {
+				log.Info("отменено")
+				return exitOK
+			}
 			if err != nil {
 				return askExit(log, err)
 			}
@@ -925,16 +1040,57 @@ func wizardRestore(u *ui.UI, log *slog.Logger, action string, archives []ui.Arch
 		opts[i] = fmt.Sprintf("%s  (%.1f МБ, %s)", a.Path, float64(a.Size)/(1<<20), a.ModTime.Format("2006-01-02 15:04"))
 	}
 	idx, err := u.Choose("Выберите архив", opts, 0)
+	if errors.Is(err, ui.ErrInputEnded) {
+		log.Info("отменено")
+		return exitOK
+	}
 	if err != nil {
 		return askExit(log, err)
 	}
 	src := mains[idx].Path
 
 	o := restore.Options{
-		Src:   src,
-		Home:  env.Discover("").Home,
-		Force: true,
-		Log:   log,
+		Src:  src,
+		Home: env.Discover("").Home,
+		Log:  log,
+	}
+	// The wizard is interactive: conflicts are resolved by asking — merge /
+	// replace / abort when the target holds data, per-file for content
+	// conflicts. Force semantics stay available through the explicit choice.
+	o.ChooseMode = func(conflicts []string) (string, error) {
+		fmt.Fprintf(os.Stderr, "\nНа машине уже есть данные: %s\n", strings.Join(conflicts, ", "))
+		idx, err := u.Choose("Как восстанавливать?", []string{
+			"Слить (merge) — ничего не удаляется, конфликты по политике",
+			"Заменить целиком (текущее уйдёт в displaced, вернётся откатом)",
+			"Отмена",
+		}, 0)
+		if err != nil {
+			return "", err
+		}
+		switch idx {
+		case 0:
+			return "merge", nil
+		case 1:
+			ok, err := u.Confirm("Заменить корни целиком? Локальные правки уедут в displaced.", false)
+			if err != nil || !ok {
+				return "abort", err
+			}
+			return "replace", nil
+		}
+		return "abort", nil
+	}
+	o.AskConflict = func(path string) (string, error) {
+		idx, err := u.Choose("Конфликт: "+path, []string{
+			"Взять версию из архива",
+			"Оставить локальную версию",
+			"Для всех остальных — из архива",
+			"Для всех остальных — локальная",
+			"Отмена",
+		}, 0)
+		if err != nil {
+			return "", err
+		}
+		return []string{"archive", "target", "archive-all", "target-all", "abort"}[idx], nil
 	}
 	o.AskPassphrase = func(encrypted bool) (string, error) {
 		if !encrypted {

@@ -3,18 +3,21 @@ package backup
 import (
 	"bytes"
 	"compress/gzip"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/chubuk/mimo-backup/internal/archive"
+	"github.com/chubuk/mimo-backup/internal/gens"
 	"github.com/chubuk/mimo-backup/internal/manifest"
 	"github.com/chubuk/mimo-backup/internal/restore"
 	"github.com/chubuk/mimo-backup/internal/secbox"
@@ -1330,5 +1333,535 @@ func TestDryRunReportsMachineLocalSkips(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(target, ".local/share/mimocode/mimocode.db")); !os.IsNotExist(err) {
 		t.Fatal("dry-run wrote files")
+	}
+}
+
+// B-2: after restore → restore → rollback, the second rollback must refuse —
+// the older generation's displaced trees were pruned by the newer restore,
+// honoring its journal would delete files and restore nothing.
+func TestRollbackSecondRefusedAfterPrune(t *testing.T) {
+	home := buildFakeHome(t)
+	dest := t.TempDir()
+	_, base := runBackup(t, home, dest, true, "abc12")
+
+	target := seedTarget(t)
+	ro := restore.Options{
+		Src: base + ".tar.gz", Home: target, Force: true, SkipProcGate: true,
+		NoProgress:    true,
+		AskPassphrase: func(bool) (string, error) { return "abc12", nil },
+	}
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("restore 1: %v", err)
+	}
+	// The second restore prunes the first generation's displaced trees
+	// (PruneDisplaced) and marks it meta-only.
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("restore 2: %v", err)
+	}
+	if err := restore.Rollback(restore.RollbackOptions{Home: target, Yes: true, SkipProcGate: true}); err != nil {
+		t.Fatalf("first rollback: %v", err)
+	}
+	state := snapshotTree(t, target)
+
+	err := restore.Rollback(restore.RollbackOptions{Home: target, Yes: true, SkipProcGate: true})
+	if !errors.Is(err, restore.ErrPruned) {
+		t.Fatalf("second rollback err = %v, want ErrPruned", err)
+	}
+	if after := snapshotTree(t, target); !reflect.DeepEqual(state, after) {
+		t.Fatal("refused rollback changed the tree")
+	}
+}
+
+// B-1: an interrupted restore (in-progress generation with displaced data)
+// is the rollback target — the stranded insurance copy comes back.
+func TestRollbackInterruptedGeneration(t *testing.T) {
+	home := buildFakeHome(t)
+	dest := t.TempDir()
+	_, base := runBackup(t, home, dest, true, "abc12")
+
+	target := seedTarget(t)
+	if err := restore.Restore(restore.Options{
+		Src: base + ".tar.gz", Home: target, Force: true, SkipProcGate: true,
+		NoProgress:    true,
+		AskPassphrase: func(bool) (string, error) { return "abc12", nil },
+	}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	// Simulate restore killed -9 right after displacing user data, before
+	// extraction: a fresh in-progress generation holding the displaced tree.
+	store, err := gens.Open(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.NewGeneration("killed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(target, "interrupted-data")
+	if err := os.MkdirAll(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(victim, "precious.txt"), []byte("PRECIOUS"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := gens.MoveTree(victim, g.DisplacedPath("interrupted-data")); err != nil {
+		t.Fatal(err)
+	}
+	g.Meta.DisplacedRoots = []string{"interrupted-data"}
+	if err := g.SaveMeta(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := restore.Rollback(restore.RollbackOptions{Home: target, Yes: true, SkipProcGate: true}); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(target, "interrupted-data", "precious.txt"))
+	if err != nil || string(b) != "PRECIOUS" {
+		t.Fatalf("interrupted generation's displaced not restored: %q, %v", b, err)
+	}
+}
+
+// V-9: a crash after a file is written but before its final journal record —
+// the last entry for the path is the intent record — must still let rollback
+// remove the partial file.
+func TestRollbackDeletesIntentJournaledFile(t *testing.T) {
+	home := buildFakeHome(t)
+	dest := t.TempDir()
+	_, base := runBackup(t, home, dest, true, "abc12")
+
+	target := seedTarget(t)
+	ro := restore.Options{
+		Src: base + ".tar.gz", Home: target, Force: true, SkipProcGate: true,
+		NoProgress:    true,
+		AskPassphrase: func(bool) (string, error) { return "abc12", nil },
+	}
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	// Newest generation, in-progress, journaling only the intent.
+	store, err := gens.Open(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.NewGeneration("crash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := g.OpenJournal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Record(gens.ExtractedEntry{Path: "crash-orphan.txt", Type: "file", Intent: true}); err != nil {
+		t.Fatal(err)
+	}
+	j.Close()
+	if err := os.WriteFile(filepath.Join(target, "crash-orphan.txt"), []byte("PARTIAL"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := restore.Rollback(restore.RollbackOptions{Home: target, Yes: true, SkipProcGate: true}); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(target, "crash-orphan.txt")); !os.IsNotExist(err) {
+		t.Fatal("intent-journaled orphan survived rollback")
+	}
+}
+
+// Q-4: project-level plugin deps (~/projects/*/.mimocode/node_modules) are
+// machine-local — never archived, and legacy archives that carry them are
+// skipped on restore. The rest of the project .mimocode is user data.
+func TestProjectNodeModulesNeverRestored(t *testing.T) {
+	dest := t.TempDir()
+	src := buildLegacyArchive(t, dest, map[string]string{
+		"home/projects/alpha/.mimocode/node_modules/x/y.node":       "NATIVE",
+		"home/projects/alpha/.mimocode/node_modules/x/package.json": "{}",
+		"home/projects/alpha/.mimocode/package.json":                "{}",
+		"home/projects/alpha/.mimocode/plans/p.md":                  "PLAN",
+		"home/projects/alpha/.mimocode/mimocode.json":               "{}",
+		"home/projects/alpha/src/main.go":                           "SRC",
+	})
+	target := t.TempDir()
+	ro := restore.Options{
+		Src: src, Home: target, Force: true, SkipProcGate: true,
+		SkipSecrets: true, NoProgress: true,
+	}
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	for _, bad := range []string{
+		"projects/alpha/.mimocode/node_modules/x/y.node",
+		"projects/alpha/.mimocode/node_modules/x/package.json",
+	} {
+		if _, err := os.Stat(filepath.Join(target, bad)); !os.IsNotExist(err) {
+			t.Fatalf("project plugin deps restored: %s", bad)
+		}
+	}
+	for _, good := range []string{
+		"projects/alpha/.mimocode/package.json",
+		"projects/alpha/.mimocode/plans/p.md",
+		"projects/alpha/.mimocode/mimocode.json",
+		"projects/alpha/src/main.go",
+	} {
+		if _, err := os.Stat(filepath.Join(target, good)); err != nil {
+			t.Fatalf("user data lost: %s: %v", good, err)
+		}
+	}
+}
+
+// Backup-side: project .mimocode/node_modules must not enter the archive.
+func TestBackupSkipsProjectNodeModules(t *testing.T) {
+	home := t.TempDir()
+	write := func(rel, content string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("projects/alpha/.mimocode/node_modules/x/y.node", "NATIVE")
+	write("projects/alpha/.mimocode/package.json", "{}")
+	write("projects/alpha/src/main.go", "SRC")
+
+	dest := t.TempDir()
+	o := Options{
+		Dest: dest, Home: home, Label: "test",
+		SkipProcGate: true, Force: true, NoSecrets: true,
+		AskPassphrase: func() (string, error) { return "", nil },
+	}
+	if err := Run(o); err != nil {
+		t.Fatalf("backup.Run: %v", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(dest, "mimo-backup-test-*.manifest.json"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("manifest glob: %v %v", matches, err)
+	}
+	f, err := os.Open(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	m, err := manifest.Load(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, e := range m.Files {
+		if strings.Contains(e.Path, ".mimocode/node_modules") {
+			t.Fatalf("project node_modules archived: %s", e.Path)
+		}
+		found[e.Path] = true
+	}
+	if !found["home/projects/alpha/.mimocode/package.json"] || !found["home/projects/alpha/src/main.go"] {
+		t.Fatalf("user data lost from the archive: %v", found)
+	}
+}
+
+// mergeRestoreOpts builds options for a merge restore of the base archive.
+func mergeRestoreOpts(base, target, onConflict string) restore.Options {
+	return restore.Options{
+		Src: base + ".tar.gz", Home: target, Merge: true,
+		OnConflict: onConflict, SkipProcGate: true, NoProgress: true,
+		SkipSecrets:   true,
+		AskPassphrase: func(bool) (string, error) { return "abc12", nil },
+	}
+}
+
+// The merge must overwrite conflicts per policy, shelter the target's
+// versions per-file, skip the DB, and roll back to the pre-merge state.
+func TestMergeArchivePolicyAndRollback(t *testing.T) {
+	home := buildFakeHome(t)
+	dest := t.TempDir()
+	_, base := runBackup(t, home, dest, true, "abc12")
+
+	target := t.TempDir()
+	write := func(rel, content string) {
+		p := filepath.Join(target, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".local/share/mimocode/memory/MEMORY.md", "TARGET-MEMORY")
+	write(".config/mimocode/AGENTS.md", "TARGET-AGENTS")
+	write(".local/share/mimocode/mimocode.db", "TARGET-DB")
+	write("only-target.txt", "KEEP-ME")
+
+	if err := restore.Restore(mergeRestoreOpts(base, target, restore.PolicyArchive)); err != nil {
+		t.Fatalf("merge restore: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(target, ".local/share/mimocode/memory/MEMORY.md")); string(b) != "# memory" {
+		t.Fatalf("archive version not written: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(target, ".config/mimocode/AGENTS.md")); string(b) != "rules" {
+		t.Fatalf("archive version not written (AGENTS): %q", b)
+	}
+	// The DB snapshot is report-only in file merge mode.
+	if b, _ := os.ReadFile(filepath.Join(target, ".local/share/mimocode/mimocode.db")); string(b) != "TARGET-DB" {
+		t.Fatalf("DB overwritten by merge: %q", b)
+	}
+	// New files written.
+	if _, err := os.Stat(filepath.Join(target, ".local/state/mimocode/kv.json")); err != nil {
+		t.Fatalf("new file not written: %v", err)
+	}
+
+	if err := restore.Rollback(restore.RollbackOptions{Home: target, Yes: true, SkipProcGate: true}); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(target, ".local/share/mimocode/memory/MEMORY.md")); string(b) != "TARGET-MEMORY" {
+		t.Fatalf("per-file displaced original not restored: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(target, ".config/mimocode/AGENTS.md")); string(b) != "TARGET-AGENTS" {
+		t.Fatalf("displaced original not restored (AGENTS): %q", b)
+	}
+	// The rollback deletes what the merge wrote but keeps target-only files.
+	if _, err := os.Stat(filepath.Join(target, ".local/state/mimocode/kv.json")); !os.IsNotExist(err) {
+		t.Fatal("merge-written file survived rollback")
+	}
+	if b, _ := os.ReadFile(filepath.Join(target, "only-target.txt")); string(b) != "KEEP-ME" {
+		t.Fatal("target-only file deleted by rollback")
+	}
+}
+
+// The newer policy: target strictly newer keeps its version, archive newer
+// overwrites.
+func TestMergeNewerPolicy(t *testing.T) {
+	home := buildFakeHome(t)
+	dest := t.TempDir()
+	_, base := runBackup(t, home, dest, true, "abc12")
+
+	target := t.TempDir()
+	write := func(rel, content string) {
+		p := filepath.Join(target, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".local/share/mimocode/memory/MEMORY.md", "TARGET-OLD")
+	write(".config/mimocode/AGENTS.md", "TARGET-NEW")
+	past := time.Now().Add(-48 * time.Hour)
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(target, ".local/share/mimocode/memory/MEMORY.md"), past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(target, ".config/mimocode/AGENTS.md"), future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := restore.Restore(mergeRestoreOpts(base, target, restore.PolicyNewer)); err != nil {
+		t.Fatalf("merge restore: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(target, ".local/share/mimocode/memory/MEMORY.md")); string(b) != "# memory" {
+		t.Fatalf("archive (newer) not applied: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(target, ".config/mimocode/AGENTS.md")); string(b) != "TARGET-NEW" {
+		t.Fatalf("target (newer) overwritten: %q", b)
+	}
+}
+
+// The target policy keeps every conflicting version as-is; identical files
+// are skipped.
+func TestMergeTargetPolicy(t *testing.T) {
+	home := buildFakeHome(t)
+	dest := t.TempDir()
+	_, base := runBackup(t, home, dest, true, "abc12")
+
+	target := t.TempDir()
+	p := filepath.Join(target, ".local/share/mimocode/memory/MEMORY.md")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("TARGET-MEMORY"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := restore.Restore(mergeRestoreOpts(base, target, restore.PolicyTarget)); err != nil {
+		t.Fatalf("merge restore: %v", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "TARGET-MEMORY" {
+		t.Fatalf("target version overwritten: %q", b)
+	}
+}
+
+// Dry-run merge prints the plan, writes nothing and creates no store.
+func TestMergeDryRunPlanOnly(t *testing.T) {
+	home := buildFakeHome(t)
+	dest := t.TempDir()
+	_, base := runBackup(t, home, dest, true, "abc12")
+
+	target := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(target, ".local/share/mimocode/memory"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, ".local/share/mimocode/memory/MEMORY.md"), []byte("TARGET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	ro := mergeRestoreOpts(base, target, restore.PolicyArchive)
+	ro.DryRun = true
+	ro.Log = slog.New(slog.NewTextHandler(&logBuf, nil))
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("merge dry-run: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, ".local/state/mimocode/kv.json")); !os.IsNotExist(err) {
+		t.Fatal("dry-run wrote files")
+	}
+	if _, err := os.Stat(filepath.Join(target, ".mimo-backup")); !os.IsNotExist(err) {
+		t.Fatal("dry-run created the store")
+	}
+	if !strings.Contains(logBuf.String(), "план слияния") {
+		t.Fatalf("no merge report: %s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "БД пропущена") {
+		t.Fatalf("DB skip not reported: %s", logBuf.String())
+	}
+}
+
+// Interactive mode chooser: "merge" routes into the merge path without
+// --merge/--force flags; "abort" leaves the tree untouched.
+func TestMergeChooseMode(t *testing.T) {
+	home := buildFakeHome(t)
+	dest := t.TempDir()
+	_, base := runBackup(t, home, dest, true, "abc12")
+
+	target := t.TempDir()
+	p := filepath.Join(target, ".local/share/mimocode/memory/MEMORY.md")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("TARGET-MEMORY"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ro := restore.Options{
+		Src: base + ".tar.gz", Home: target, SkipProcGate: true, NoProgress: true,
+		SkipSecrets:   true,
+		AskPassphrase: func(bool) (string, error) { return "abc12", nil },
+		ChooseMode:    func([]string) (string, error) { return "merge", nil },
+		OnConflict:    restore.PolicyArchive,
+	}
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("restore via chooser: %v", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "# memory" {
+		t.Fatalf("merge not applied via chooser: %q", b)
+	}
+	if err := restore.Rollback(restore.RollbackOptions{Home: target, Yes: true, SkipProcGate: true}); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "TARGET-MEMORY" {
+		t.Fatalf("original not restored: %q", b)
+	}
+
+	// Abort: nothing written, no store.
+	ro2 := ro
+	ro2.ChooseMode = func([]string) (string, error) { return "abort", nil }
+	if err := restore.Restore(ro2); err != nil {
+		t.Fatalf("abort: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, ".local/state/mimocode/kv.json")); !os.IsNotExist(err) {
+		t.Fatal("abort wrote files")
+	}
+
+	// Without a chooser (non-TTY) and without flags: the old refusal.
+	ro3 := ro
+	ro3.ChooseMode = nil
+	err := restore.Restore(ro3)
+	if err == nil || !strings.Contains(err.Error(), "цели уже существуют") {
+		t.Fatalf("non-TTY conflict err = %v", err)
+	}
+}
+
+// End-to-end DB three-way merge: the archive's additions land, target-only
+// rows survive, conflicting rows default to report-only (target keeps them).
+func TestMergeDBEndToEnd(t *testing.T) {
+	// Source home: a real SQLite DB (cold-copy snapshot without a mimo binary).
+	srcHome := t.TempDir()
+	srcDB := filepath.Join(srcHome, ".local/share/mimocode/mimocode.db")
+	if err := os.MkdirAll(filepath.Dir(srcDB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sdb, err := sql.Open("sqlite", srcDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sdb.Exec("CREATE TABLE memos (id TEXT PRIMARY KEY, note TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sdb.Exec("INSERT INTO memos VALUES ('a','arch-a'),('b','arch-b')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dest := t.TempDir()
+	_, base := runBackup(t, srcHome, dest, false, "")
+
+	// Target: its own DB with a conflicting row and a target-only row.
+	target := t.TempDir()
+	targetDB := filepath.Join(target, ".local/share/mimocode/mimocode.db")
+	if err := os.MkdirAll(filepath.Dir(targetDB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tdb, err := sql.Open("sqlite", targetDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tdb.Exec("CREATE TABLE memos (id TEXT PRIMARY KEY, note TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tdb.Exec("INSERT INTO memos VALUES ('a','target-a'),('c','target-c')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tdb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ro := restore.Options{
+		Src: base + ".tar.gz", Home: target, Merge: true,
+		SkipProcGate: true, NoProgress: true, SkipSecrets: true,
+	}
+	if err := restore.Restore(ro); err != nil {
+		t.Fatalf("merge restore: %v", err)
+	}
+
+	check, err := sql.Open("sqlite", targetDB+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer check.Close()
+	rows := map[string]string{}
+	rset, err := check.Query("SELECT id, note FROM memos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rset.Next() {
+		var id, note string
+		if err := rset.Scan(&id, &note); err != nil {
+			t.Fatal(err)
+		}
+		rows[id] = note
+	}
+	if err := rset.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"a": "target-a", "b": "arch-b", "c": "target-c"}
+	for id, w := range want {
+		if rows[id] != w {
+			t.Errorf("memo %s = %q, want %q (all: %v)", id, rows[id], w, rows)
+		}
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("rows = %v, want %v", rows, want)
 	}
 }

@@ -97,7 +97,9 @@ func (u *UI) Choose(prompt string, options []string, defIdx int) (int, error) {
 }
 
 // ReadPassword reads a password with terminal echo off. It is used for both
-// entry and confirmation; callers loop on mismatch.
+// entry and confirmation; callers loop on mismatch. Without a terminal it
+// refuses (echoed input would leak the password to logs and shoulder
+// surfers) — use --passphrase-file or the env var instead.
 func (u *UI) ReadPassword(prompt string) (string, error) {
 	fmt.Fprintf(u.out, "%s: ", prompt)
 
@@ -106,14 +108,15 @@ func (u *UI) ReadPassword(prompt string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if isTTY {
-		noecho := *old
-		termiosNoEcho(&noecho)
-		if err := termiosSet(fd, &noecho); err != nil {
-			return "", err
-		}
-		defer termiosSet(fd, old)
+	if !isTTY {
+		return "", ErrNotTTY
 	}
+	noecho := *old
+	termiosNoEcho(&noecho)
+	if err := termiosSet(fd, &noecho); err != nil {
+		return "", err
+	}
+	defer termiosSet(fd, old)
 
 	line, err := u.in.ReadString('\n')
 	fmt.Fprintln(u.out)
@@ -126,8 +129,17 @@ func (u *UI) ReadPassword(prompt string) (string, error) {
 // ReadPasswordNew asks twice (creation) and validates the policy, looping
 // until both entries match and are valid.
 func (u *UI) ReadPasswordNew() (string, error) {
+	return u.passwordLoop(
+		func() (string, error) { return u.ReadPassword(secbox.PasswordHint) },
+		func() (string, error) { return u.ReadPassword("повторите пароль") },
+	)
+}
+
+// passwordLoop is the validate-and-match loop of ReadPasswordNew. ask and
+// reask are injectable so tests can drive the loop without a terminal.
+func (u *UI) passwordLoop(ask, reask func() (string, error)) (string, error) {
 	for {
-		p1, err := u.ReadPassword(secbox.PasswordHint)
+		p1, err := ask()
 		if err != nil {
 			return "", err
 		}
@@ -135,7 +147,7 @@ func (u *UI) ReadPasswordNew() (string, error) {
 			fmt.Fprintf(u.out, "Ошибка: %v\n", err)
 			continue
 		}
-		p2, err := u.ReadPassword("повторите пароль")
+		p2, err := reask()
 		if err != nil {
 			return "", err
 		}
@@ -165,6 +177,15 @@ var ErrNotTTY = errors.New("нет терминала для ввода паро
 // ErrInputEnded reports that the input stream closed mid-prompt (Ctrl-D or
 // a closed stdin) — an abort, not a failure.
 var ErrInputEnded = errors.New("ввод завершён — отменено")
+
+// IsTerminal reports whether f is an interactive terminal via a termios
+// probe. Unlike a ModeCharDevice check it does not mistake /dev/null (also
+// a character device) for a terminal — that matters for scripts whose stdin
+// is redirected: prompts would hang instead of failing fast.
+func IsTerminal(f *os.File) bool {
+	_, isTTY, err := termiosGet(int(f.Fd()))
+	return err == nil && isTTY
+}
 
 // inputEnded maps EOF on the input stream to ErrInputEnded so prompts never
 // surface a raw "EOF" to the user.

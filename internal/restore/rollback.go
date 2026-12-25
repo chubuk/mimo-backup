@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/chubuk/mimo-backup/internal/archive"
@@ -19,6 +20,9 @@ import (
 var (
 	// ErrNoGeneration (exit 7): nothing to roll back.
 	ErrNoGeneration = errors.New("нет поколения для отката")
+	// ErrPruned (exit 2): the newest generation's displaced data was pruned;
+	// rolling it back would delete files without restoring anything.
+	ErrPruned = errors.New("displaced поколений прорежен")
 	// ErrConflict (exit 2): user data that rollback would destroy.
 	ErrConflict = errors.New("конфликт отката")
 )
@@ -67,12 +71,27 @@ func Rollback(o RollbackOptions) error {
 	if err != nil {
 		return err
 	}
+	release, err := gens.LockStore(o.Home)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if swept, sErr := store.SweepStale(gens.StaleSweepAge); sErr != nil {
+		return sErr
+	} else if len(swept) > 0 {
+		o.Log.Info("зависшие поколения завершены", "generations", swept)
+	}
 	g, err := store.Latest()
 	if err != nil {
 		return err
 	}
 	if g == nil {
 		return ErrNoGeneration
+	}
+	if g.Meta.Pruned {
+		// PruneDisplaced already removed this generation's insurance copy:
+		// honoring the journal would delete files and restore nothing.
+		return fmt.Errorf("%w: поколение %s больше не хранит displaced — откат невозможен", ErrPruned, g.ID())
 	}
 
 	entries, err := g.Extracted()
@@ -84,13 +103,23 @@ func Rollback(o RollbackOptions) error {
 	}
 
 	// --- conflict report ------------------------------------------------
+	// Journal entries are partitioned: written ones (rollback deletes them)
+	// and per-file displaced originals (merge mode — rollback restores them).
 	// Later journal entries win (secrets re-record the redacted copies).
 	last := map[string]gens.ExtractedEntry{}
+	displaced := map[string]gens.ExtractedEntry{}
 	for _, e := range entries {
+		if e.Displaced {
+			displaced[e.Path] = e
+			continue
+		}
 		last[e.Path] = e
 	}
 	entrySet := map[string]bool{}
 	for p := range last {
+		entrySet[p] = true
+	}
+	for p := range displaced {
 		entrySet[p] = true
 	}
 	var modified, extra []string
@@ -123,7 +152,7 @@ func Rollback(o RollbackOptions) error {
 		}
 	}
 	for _, r := range g.Meta.DisplacedRoots {
-		if _, err := os.Stat(g.DisplacedPath(r)); err != nil {
+		if _, err := os.Lstat(g.DisplacedPath(r)); err != nil {
 			continue // nothing was displaced for this root
 		}
 		root := filepath.Join(o.Home, filepath.FromSlash(r))
@@ -181,8 +210,16 @@ func Rollback(o RollbackOptions) error {
 	// --- delete what the restore wrote ----------------------------------
 	// Order: files, then symlinks, then dirs the restore created (deepest
 	// first). Files added by the user outside displaced roots are kept.
+	// Paths with a per-file displaced original are skipped here — the
+	// original comes back over our version in the next phase. Removal
+	// failures abort the rollback BEFORE its status is recorded and before
+	// any displaced tree moves — a half-undone rollback would be
+	// unrecoverable.
 	var files, symlinks, dirs []gens.ExtractedEntry
-	for _, e := range entries {
+	for rel, e := range last {
+		if _, sheltered := displaced[rel]; sheltered {
+			continue
+		}
 		switch e.Type {
 		case "file":
 			files = append(files, e)
@@ -194,22 +231,62 @@ func Rollback(o RollbackOptions) error {
 			}
 		}
 	}
+	var removeErrs []string
 	for _, e := range files {
-		_ = os.Remove(filepath.Join(o.Home, filepath.FromSlash(e.Path)))
+		if err := os.Remove(filepath.Join(o.Home, filepath.FromSlash(e.Path))); err != nil && !os.IsNotExist(err) {
+			removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", e.Path, err))
+		}
 	}
 	for _, e := range symlinks {
-		_ = os.Remove(filepath.Join(o.Home, filepath.FromSlash(e.Path)))
+		if err := os.Remove(filepath.Join(o.Home, filepath.FromSlash(e.Path))); err != nil && !os.IsNotExist(err) {
+			removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", e.Path, err))
+		}
 	}
 	// Reverse-sorted paths remove children before parents.
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Path > dirs[j].Path })
 	for _, e := range dirs {
-		_ = os.Remove(filepath.Join(o.Home, filepath.FromSlash(e.Path))) // only if empty
+		err := os.Remove(filepath.Join(o.Home, filepath.FromSlash(e.Path)))
+		switch {
+		case err == nil || os.IsNotExist(err):
+			// gone — as intended
+		case errors.Is(err, syscall.ENOTEMPTY):
+			// "only if empty": the user keeps files they added inside.
+			o.Log.Info("каталог не пуст, оставлен", "path", e.Path)
+		default:
+			removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", e.Path, err))
+		}
+	}
+	if len(removeErrs) > 0 {
+		return fmt.Errorf("откат прерван: не удалось удалить %d путей: %s",
+			len(removeErrs), strings.Join(firstN(removeErrs, 10), ", "))
+	}
+
+	// --- per-file displaced originals (merge mode) -----------------------
+	// The target's version each overwritten path held before the merge —
+	// moved back over whatever the merge wrote.
+	if len(displaced) > 0 {
+		rels := make([]string, 0, len(displaced))
+		for rel := range displaced {
+			rels = append(rels, rel)
+		}
+		sort.Strings(rels)
+		for _, rel := range rels {
+			src := g.DisplacedPath(rel)
+			if _, err := os.Lstat(src); err != nil {
+				return fmt.Errorf("страховка потеряна для %s: %w", rel, err)
+			}
+			dst := filepath.Join(o.Home, filepath.FromSlash(rel))
+			if err := gens.MoveTree(src, dst); err != nil {
+				return fmt.Errorf("возврат %s: %w", rel, err)
+			}
+		}
+		o.Log.Info("исходные версии возвращены", "count", len(rels))
 	}
 
 	// --- put the displaced trees back -----------------------------------
 	for _, r := range g.Meta.DisplacedRoots {
 		src := g.DisplacedPath(r)
-		if _, err := os.Stat(src); err != nil {
+		if _, err := os.Lstat(src); err != nil {
 			continue
 		}
 		dst := filepath.Join(o.Home, filepath.FromSlash(r))

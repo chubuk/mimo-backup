@@ -3,6 +3,7 @@ package ui
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,14 +87,12 @@ func TestChoose(t *testing.T) {
 }
 
 func TestReadPasswordNotTTY(t *testing.T) {
-	// strings.Reader is not a tty: ReadPassword should fall back to plain read.
+	// No terminal attached (test stdin): ReadPassword must refuse instead
+	// of silently reading the password with echo on.
 	u, out := newTestUI("abc12\n")
-	pw, err := u.ReadPassword("пароль")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pw != "abc12" {
-		t.Fatalf("pw = %q", pw)
+	_, err := u.ReadPassword("пароль")
+	if !errors.Is(err, ErrNotTTY) {
+		t.Fatalf("err = %v, want ErrNotTTY", err)
 	}
 	if !strings.Contains(out.String(), "пароль") {
 		t.Fatalf("prompt not printed")
@@ -101,9 +100,12 @@ func TestReadPasswordNotTTY(t *testing.T) {
 }
 
 func TestReadPasswordNewMismatchLoops(t *testing.T) {
-	// First pair mismatched, second matches.
-	u, _ := newTestUI("abc12\nabc13\nabc12\nabc12\n")
-	pw, err := u.ReadPasswordNew()
+	// First pair mismatched, second matches — driven without a terminal.
+	u, _ := newTestUI("")
+	lines := []string{"abc12", "abc13", "abc12", "abc12"}
+	i := 0
+	next := func() (string, error) { l := lines[i]; i++; return l, nil }
+	pw, err := u.passwordLoop(next, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,8 +116,11 @@ func TestReadPasswordNewMismatchLoops(t *testing.T) {
 
 func TestReadPasswordNewInvalidLoops(t *testing.T) {
 	// "ab cd" invalid, then "abc12" twice.
-	u, _ := newTestUI("ab cd\nabc12\nabc12\n")
-	pw, err := u.ReadPasswordNew()
+	u, _ := newTestUI("")
+	lines := []string{"ab cd", "abc12", "abc12"}
+	i := 0
+	next := func() (string, error) { l := lines[i]; i++; return l, nil }
+	pw, err := u.passwordLoop(next, next)
 	if err != nil {
 		t.Fatal(err)
 	}

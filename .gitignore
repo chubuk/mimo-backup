@@ -12,3 +12,4 @@
 
 # Agent metadata (не для репозитория)
 .mimocode/
+.hermes/

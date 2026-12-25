@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/chubuk/mimo-backup/internal/gens"
 )
 
 // FixNestedOptions configures the v1.0.0 repair run.
@@ -33,6 +35,16 @@ func FixNested(o FixNestedOptions) error {
 		o.Log = slog.Default()
 	}
 	home := o.Home
+	if o.Apply {
+		// --apply mutates the store (safety copies may reference it) and the
+		// home tree: hold the store lock like restore/rollback do. Dry-run
+		// (the default) needs no lock.
+		release, err := gens.LockStore(home)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	nested := filepath.Join(home, "home")
 	if fi, err := os.Stat(nested); err != nil || !fi.IsDir() {
 		return fmt.Errorf("%s не найден — похоже, эта машина не пострадала от бага v1.0.0", nested)
@@ -93,21 +105,21 @@ func FixNested(o FixNestedOptions) error {
 			}
 			continue
 		case ".local", ".config", ".cache":
-			if fi, err := os.Stat(dst); err == nil && fi.IsDir() {
-				if empty, _ := isEmptyDir(dst); empty {
-					moved = append(moved, fmt.Sprintf("%s: пустая оболочка заменена", name))
-					if o.Apply {
-						if err := os.Remove(dst); err != nil {
-							return err
-						}
-						if err := gensMove(src, dst); err != nil {
-							return err
-						}
-					}
-					continue
-				}
-				// Non-empty: merge below without overwriting.
+			// Always merge (never wholesale-move): even an empty live shell
+			// must not receive the machine-local subtrees of the nested tree
+			// (cache/mimocode, config/mimocode/node_modules) — merging them
+			// back breaks the target's plugin setup again (§3).
+			n, skipped, err := mergeMove(src, dst, name, &conflicts, o.Apply, nestedMachineLocalFilter(name))
+			if err != nil {
+				return err
 			}
+			if n > 0 {
+				moved = append(moved, fmt.Sprintf("%s: слито файлов без затирания: %d", name, n))
+			}
+			if skipped > 0 {
+				moved = append(moved, fmt.Sprintf("%s: машинно-зависимое оставлено в ~/home: %d путей", name, skipped))
+			}
+			continue
 		}
 
 		if _, err := os.Lstat(dst); err != nil {
@@ -120,7 +132,7 @@ func FixNested(o FixNestedOptions) error {
 			continue
 		}
 		// Target exists: merge without overwriting.
-		n, err := mergeMove(src, dst, name, &conflicts, o.Apply)
+		n, _, err := mergeMove(src, dst, name, &conflicts, o.Apply, nil)
 		if err != nil {
 			return err
 		}
@@ -211,17 +223,40 @@ func restoreRC(home, name, nestedSrc string, o FixNestedOptions) (string, error)
 	return "", nil
 }
 
+// nestedMachineLocalFilter returns the skip rule for the machine-local
+// subtrees of a nested .cache/.config/.local tree: per §3 they must never
+// reach the live installation, so they stay in the nested tree.
+func nestedMachineLocalFilter(top string) func(rel string) bool {
+	return func(rel string) bool {
+		switch top {
+		case ".cache":
+			return rel == "mimocode" || strings.HasPrefix(rel, "mimocode/")
+		case ".config":
+			nm := filepath.Join("mimocode", "node_modules")
+			return rel == nm || strings.HasPrefix(rel, nm+string(filepath.Separator))
+		}
+		return false
+	}
+}
+
 // mergeMove moves files from src into dst without overwriting anything.
-// Same-path files are collected as conflicts. Returns the number moved.
-func mergeMove(src, dst, label string, conflicts *[]string, apply bool) (int, error) {
-	moved := 0
-	err := filepath.Walk(src, func(p string, fi os.FileInfo, err error) error {
+// Same-path files are collected as conflicts; paths matching skip stay in
+// the nested tree. Returns the number moved and skipped.
+func mergeMove(src, dst, label string, conflicts *[]string, apply bool, skip func(rel string) bool) (moved, skipped int, err error) {
+	err = filepath.Walk(src, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
 		rel, err := filepath.Rel(src, p)
 		if err != nil {
 			return err
+		}
+		if skip != nil && skip(filepath.ToSlash(rel)) {
+			if fi.IsDir() {
+				return filepath.SkipDir
+			}
+			skipped++
+			return nil
 		}
 		target := filepath.Join(dst, rel)
 		if fi.IsDir() {
@@ -243,12 +278,12 @@ func mergeMove(src, dst, label string, conflicts *[]string, apply bool) (int, er
 		return nil
 	})
 	if err != nil {
-		return moved, err
+		return moved, skipped, err
 	}
 	if apply {
 		_ = removeTreeIfEmpty(src)
 	}
-	return moved, nil
+	return moved, skipped, nil
 }
 
 func gensMove(src, dst string) error {

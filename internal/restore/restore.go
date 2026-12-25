@@ -49,6 +49,26 @@ type Options struct {
 	Passphrase string
 	// SkipProcGate disables the mimo-process check (tests only).
 	SkipProcGate bool
+
+	// Merge turns restore into a per-entry merge against the populated
+	// target: nothing is displaced wholesale, conflicts follow OnConflict.
+	Merge bool
+	// OnConflict is the merge conflict policy: newer|archive|target|ask.
+	// Empty means "ask" when a mode chooser is present, "newer" otherwise.
+	OnConflict string
+	// AskConflict is consulted per conflict under the ask policy; answers
+	// "archive"|"target"|"archive-all"|"target-all"|"abort".
+	AskConflict func(path string) (string, error)
+	// ChooseMode is asked when the target holds data and neither --merge
+	// nor --force was given (interactive runs). Answers:
+	// "merge"|"replace"|"abort".
+	ChooseMode func(conflicts []string) (mode string, err error)
+
+	// DBPolicies maps table → conflict policy for the three-way DB merge
+	// (theirs-wins|ours-wins|report-only). Unset tables use report-only.
+	DBPolicies map[string]string
+	// NoDBMerge disables the three-way DB merge entirely (files only).
+	NoDBMerge bool
 }
 
 // Exit-code mapping helpers used by the CLI.
@@ -220,6 +240,10 @@ func Restore(o Options) error {
 	}
 
 	if o.DryRun {
+		if o.Merge {
+			reportMachineLocalSkips(o, m)
+			return MergeDryRun(o, m)
+		}
 		reportMachineLocalSkips(o, m)
 		o.Log.Info("dry-run: восстановление пропущено", "files", len(m.Files))
 		return nil
@@ -254,25 +278,56 @@ func Restore(o Options) error {
 		o.Passphrase = passphrase
 	}
 
-	// Conflict preflight (before any bookkeeping).
-	if !o.Force {
-		if conflicts := existingTargets(o.Home, m, o); len(conflicts) > 0 {
-			return fmt.Errorf("цели уже существуют (use --force для замены с откатом через ~/.mimo-backup): %s", strings.Join(conflicts, ", "))
+	// Conflict preflight (before any bookkeeping). With a mode chooser
+	// (interactive run) the user picks merge/replace; scripts use flags.
+	merge := o.Merge
+	force := o.Force
+	if conflicts := existingTargets(o.Home, m, o); len(conflicts) > 0 && !merge && !force {
+		if o.ChooseMode == nil {
+			return fmt.Errorf("цели уже существуют (используйте --force для замены с откатом, --merge для слияния): %s",
+				strings.Join(conflicts, ", "))
+		}
+		mode, err := o.ChooseMode(conflicts)
+		if err != nil {
+			return err
+		}
+		switch mode {
+		case "merge":
+			merge = true
+		case "replace":
+			force = true
+		default:
+			o.Log.Info("отменено")
+			return nil
 		}
 	}
 
 	// Generation bookkeeping: everything below is journaled and rollbackable.
+	// Hold the store lock for the whole mutation: parallel restore/rollback/
+	// cleanup must never interleave in ~/.mimo-backup.
+	release, err := gens.LockStore(o.Home)
+	if err != nil {
+		return err
+	}
+	defer release()
 	store, err := gens.Open(o.Home)
 	if err != nil {
 		return err
+	}
+	if swept, sErr := store.SweepStale(gens.StaleSweepAge); sErr != nil {
+		return sErr
+	} else if len(swept) > 0 {
+		o.Log.Info("зависшие поколения завершены", "generations", swept)
 	}
 	g, err := store.NewGeneration(o.Src)
 	if err != nil {
 		return err
 	}
 	roots := restoreRoots(m, o)
-	g.Meta.DisplacedRoots = roots
-	g.Meta.DirMTimes = recordDirMTimes(o.Home, m, o)
+	if !merge {
+		g.Meta.DisplacedRoots = roots
+		g.Meta.DirMTimes = recordDirMTimes(o.Home, m, o)
+	}
 	if err := g.SaveMeta(); err != nil {
 		return err // fsync before the first rename
 	}
@@ -283,17 +338,30 @@ func Restore(o Options) error {
 		}
 	}
 
-	if o.Force {
+	if !merge && force {
 		if err := displaceRoots(o.Log, o.Home, g, roots); err != nil {
 			_ = g.SetStatus(gens.StatusFailed)
 			return err
 		}
 	}
 
-	if err := extract(o, m, g, false); err != nil {
-		_ = g.SetStatus(gens.StatusFailed)
-		_ = store.LogEvent(gens.Event{Event: "restore", Gen: g.ID(), Note: "failed: " + err.Error()})
-		return err
+	if merge {
+		if err := MergeRestore(o, m, g); err != nil {
+			_ = g.SetStatus(gens.StatusFailed)
+			_ = store.LogEvent(gens.Event{Event: "restore", Gen: g.ID(), Note: "failed: " + err.Error()})
+			return err
+		}
+		// The DB has its own three-way mode; an infrastructure failure here
+		// does not undo the (already applied) file merge.
+		if err := runDBMerge(o, m, g); err != nil {
+			o.Log.Warn("слияние БД не удалось — БД не тронута", "err", err)
+		}
+	} else {
+		if err := extract(o, m, g, false); err != nil {
+			_ = g.SetStatus(gens.StatusFailed)
+			_ = store.LogEvent(gens.Event{Event: "restore", Gen: g.ID(), Note: "failed: " + err.Error()})
+			return err
+		}
 	}
 
 	if secPath != "" {
@@ -312,7 +380,12 @@ func Restore(o Options) error {
 			_ = g.SaveMeta()
 		}
 	}
-	_ = g.SetStatus(gens.StatusApplied)
+	if err := g.SetStatus(gens.StatusApplied); err != nil {
+		// Leaving the generation in-progress is safe: B-1 rollback treats it
+		// as a candidate, and pruning old displaced trees now would destroy
+		// the only other rollback points while this one is unrecorded.
+		return fmt.Errorf("статус applied: %w", err)
+	}
 	_ = store.LogEvent(gens.Event{Event: "restore", Gen: g.ID(), Note: "applied"})
 	if pruned, err := store.PruneDisplaced(g.ID()); err == nil && len(pruned) > 0 {
 		o.Log.Info("страховки старых поколений очищены", "generations", pruned)
@@ -483,6 +556,11 @@ func extract(o Options, m *manifest.Manifest, g *gens.Generation, verifyOnly boo
 			if err = rec.Ensure(rel, full); err != nil {
 				return err
 			}
+			if journal != nil {
+				if err = journal.Record(gens.ExtractedEntry{Path: rel, Type: "symlink", Link: hdr.Linkname, Intent: true}); err != nil {
+					return err
+				}
+			}
 			os.Remove(full)
 			if err = os.Symlink(hdr.Linkname, full); err != nil {
 				return err
@@ -499,6 +577,15 @@ func extract(o Options, m *manifest.Manifest, g *gens.Generation, verifyOnly boo
 			if !verifyOnly {
 				if err = rec.Ensure(rel, full); err != nil {
 					return err
+				}
+				if journal != nil {
+					// Write-ahead: record the intention before the path exists,
+					// so a crash can never leave an unjournaled file behind.
+					// Intent entries participate in rollback deletion (idempotent)
+					// but carry no hash, so the conflict report skips them.
+					if err = journal.Record(gens.ExtractedEntry{Path: rel, Type: "file", Intent: true}); err != nil {
+						return err
+					}
 				}
 				out, err = archive.CreateFileSafe(base, full, os.FileMode(hdr.Mode))
 				if err != nil {
@@ -521,7 +608,7 @@ func extract(o Options, m *manifest.Manifest, g *gens.Generation, verifyOnly boo
 			if journal != nil {
 				// Record what is actually on disk before any check, so
 				// rollback can clean up even a hash-mismatched write.
-				if err = journal.Record(gens.ExtractedEntry{Path: rel, Type: "file", SHA256: sum}); err != nil {
+				if err = journal.RecordWritten(gens.ExtractedEntry{Path: rel, Type: "file", SHA256: sum}); err != nil {
 					return err
 				}
 			}
@@ -671,7 +758,11 @@ func isMachineLocal(name string) bool {
 			return true
 		}
 	}
-	return false
+	// Project-level plugin deps (~/projects/*/.mimocode/node_modules) are
+	// built for the source platform, exactly like the config-side ones —
+	// restoring them breaks plugins on the target machine.
+	return strings.HasSuffix(name, "/.mimocode/node_modules") ||
+		strings.Contains(name, "/.mimocode/node_modules/")
 }
 
 // archiveName rebuilds the canonical archive path from a cleaned home-relative
@@ -988,7 +1079,8 @@ func displaceRoots(log *slog.Logger, home string, g *gens.Generation, roots []st
 		if err := gens.MoveTree(p, dst); err != nil {
 			return fmt.Errorf("displace %s: %w", r, err)
 		}
-		log.Info("существующий путь отодвинут", "from", p, "to", dst)
+		log.Warn("корень заменяется целиком — правки цели уезжают в displaced (вернутся откатом)",
+			"root", p, "displaced", dst)
 	}
 	return nil
 }
@@ -1096,12 +1188,72 @@ func restoreSecrets(o Options, m *manifest.Manifest, g *gens.Generation, secPath
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		// Redacted copies are replaced unconditionally; other conflicts need --force.
-		if _, err := os.Lstat(full); err == nil && !redacted[hdr.Name] && !o.Force {
+		// Redacted copies are replaced unconditionally (documented flow);
+		// other conflicts need --force outside merge mode.
+		if _, lerr := os.Lstat(full); lerr == nil && !redacted[hdr.Name] && !o.Merge && !o.Force {
 			return fmt.Errorf("%s уже существует (use --force)", hdr.Name)
+		}
+		// Merge mode: identical content is a skip, differing content follows
+		// the conflict policy with per-file displacement.
+		if fi, lerr := os.Lstat(full); lerr == nil && o.Merge && !o.Force {
+			var incoming bytes.Buffer
+			if _, err := io.Copy(&incoming, tr); err != nil {
+				return err
+			}
+			sum := hex.EncodeToString(hashBytes(incoming.Bytes()))
+			tsum, _, terr := archive.HashFile(full)
+			if terr == nil && tsum == sum {
+				continue // совпадает
+			}
+			act, err := mergeSecretDecision(o, rel, fi, hdr.ModTime)
+			if err != nil {
+				return err
+			}
+			if act != "archive" {
+				continue // цель сохраняет свою версию
+			}
+			if g != nil && journal != nil {
+				if err := displacePerFile(g, journal, o.Home, rel); err != nil {
+					return err
+				}
+			}
+			if err := rec.Ensure(rel, full); err != nil {
+				return err
+			}
+			if journal != nil {
+				if err := journal.Record(gens.ExtractedEntry{Path: rel, Type: "file", Intent: true}); err != nil {
+					return err
+				}
+			}
+			out, err := archive.CreateFileSafe(o.Home, full, 0o600)
+			if err != nil {
+				return err
+			}
+			if _, err := out.Write(incoming.Bytes()); err != nil {
+				out.Close()
+				return err
+			}
+			if err := out.Sync(); err != nil {
+				out.Close()
+				return err
+			}
+			if err := out.Close(); err != nil {
+				return err
+			}
+			if journal != nil {
+				if err := journal.RecordWritten(gens.ExtractedEntry{Path: rel, Type: "file", SHA256: sum}); err != nil {
+					return err
+				}
+			}
+			continue
 		}
 		if err := rec.Ensure(rel, full); err != nil {
 			return err
+		}
+		if journal != nil {
+			if err := journal.Record(gens.ExtractedEntry{Path: rel, Type: "file", Intent: true}); err != nil {
+				return err
+			}
 		}
 		out, err := archive.CreateFileSafe(o.Home, full, 0o600)
 		if err != nil {
@@ -1117,7 +1269,7 @@ func restoreSecrets(o Options, m *manifest.Manifest, g *gens.Generation, secPath
 			if err != nil {
 				return err
 			}
-			if err := journal.Record(gens.ExtractedEntry{Path: rel, Type: "file", SHA256: sum}); err != nil {
+			if err := journal.RecordWritten(gens.ExtractedEntry{Path: rel, Type: "file", SHA256: sum}); err != nil {
 				return err
 			}
 		}

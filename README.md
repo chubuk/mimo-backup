@@ -13,6 +13,7 @@ Linux-машинами через USB-архив. Один статически�
 - **Секреты отдельно**: `auth.json`, ключи, токены — в архиве секретов с опциональным паролем (Argon2id + AES-256-GCM)
 - **`--encrypt`**: весь архив в один зашифрованный контейнер `.mimosec` (данные + опись + секреты)
 - **Откат одной командой**: `mimo-backup rollback` возвращает систему как было до восстановления (дерево байт-в-байт)
+- **Слияние вместо замены**: `restore --merge` переносит только различия и ничего не удаляет; конфликты — по политике (`newer`/`archive`/`target`/`ask`); БД `mimocode.db` сливается three-way по PRIMARY KEY без дубликатов; всё откатываемо
 - **Git-история настроек**: правки в `~/.config/mimocode/**` и rc-файлах видны в `history`, изменения сохраняются перед откатом
 - **Проверка целостности**: sha256 каждого файла + sha256 всего архива; `verify --quick` / `--full`
 - **Лента прогресса** 0–100% с ETA; имена архивов всегда содержат дату
@@ -22,18 +23,21 @@ Linux-машинами через USB-архив. Один статически�
 
 ### Linux (deb, amd64/arm64)
 
+deb-пакет собирается локально (CI собирает только macOS pkg). Если есть
+локальная сборка:
+
 ```bash
-sudo dpkg -i mimo-backup_1.2.0_amd64.deb
+sudo dpkg -i mimo-backup_1.3.0_amd64.deb
 ```
 
 ### macOS (pkg, Apple Silicon и Intel)
 
-Универсальный инсталлятор `mimo-backup-1.2.0-macos.pkg` из
+Универсальный инсталлятор `mimo-backup-1.3.0-macos.pkg` из
 [релиза](https://github.com/chubuk/mimo-backup/releases) — работает на
 Mac с чипами M1/M2/M3 (Apple Silicon) и на Intel:
 
 ```bash
-sudo installer -pkg mimo-backup-1.2.0-macos.pkg -target /
+sudo installer -pkg mimo-backup-1.3.0-macos.pkg -target /
 ```
 
 Либо просто положите бинарник в PATH: `mimo-backup-darwin-arm64`
@@ -44,7 +48,7 @@ sudo installer -pkg mimo-backup-1.2.0-macos.pkg -target /
 Нужен Go 1.26+ (см. `go.mod`), внешних зависимостей нет:
 
 ```bash
-go build -ldflags="-s -w -X main.version=1.2.0" -o ~/.local/bin/mimo-backup ./cmd/mimo-backup
+go build -ldflags="-s -w -X main.version=1.3.0" -o ~/.local/bin/mimo-backup ./cmd/mimo-backup
 ```
 
 ## Быстрый старт
@@ -61,6 +65,12 @@ mimo-backup backup --dest /media/chubuk/USB
 #   затем:
 mimo-backup restore --src /media/chubuk/USB/mimo-backup-*.tar.gz
 # затем: mimo → /login  (или восстановите секреты сразу)
+
+# на машине, где данные уже есть и терять их нельзя — слияние:
+mimo-backup restore --src ...tar.gz --merge --dry-run   # сначала план
+mimo-backup restore --src ...tar.gz --merge             # конфликты: newer|archive|target|ask
+# БД mimocode.db сливается three-way по PRIMARY KEY (конфликты строк по
+# умолчанию остаются на цели и попадают в отчёт; --db-policy table=policy).
 ```
 
 > **Важно:** установка mimo (`~/.mimocode`), её кеш (`~/.cache/mimocode`) и
@@ -68,9 +78,11 @@ mimo-backup restore --src /media/chubuk/USB/mimo-backup-*.tar.gz
 > архивы (≤1.1.1) их содержат — restore такие записи пропускает, рабочая
 > установка на машине остаётся нетронутой.
 
-Совместимость: архивы 1.1.x восстанавливаются версией 1.2.0 (установка из них
-пропускается), а архивы 1.2.0 — любой более поздней версией. Данные, секреты и
-формат манифеста не менялись.
+Совместимость: архивы 1.1.x и 1.2.x восстанавливаются версией 1.3.0
+(машинно-зависимые пути из них пропускаются, проектные node_modules — с 1.3.0),
+а архивы 1.3.0 — любой более поздней версией. Формат манифеста
+(`schema_version`) не менялся; поколений до 1.3.0 не имеют флага `pruned` —
+их второй откат откладывается как и раньше.
 
 ## Команды
 

@@ -464,6 +464,11 @@ func isTransient(arch, name string) bool {
 	if arch == "home/.config/mimocode/node_modules" || strings.HasPrefix(arch, "home/.config/mimocode/node_modules/") {
 		return true
 	}
+	// Project-level plugin deps (~/projects/*/.mimocode/node_modules) are
+	// built for the source platform exactly like the config-side ones.
+	if strings.HasSuffix(arch, "/.mimocode/node_modules") || strings.Contains(arch, "/.mimocode/node_modules/") {
+		return true
+	}
 	return false
 }
 
@@ -821,17 +826,42 @@ func writeMainArchive(o Options, roots env.Roots, items []item, staging string, 
 	return nil
 }
 
-// writeSidecar writes the authoritative manifest next to the main archive.
+// writeSidecar writes the authoritative manifest next to the main archive
+// (tmp + fsync + rename, so a crash never leaves a half-written sidecar
+// standing in for the authoritative one).
 func writeSidecar(o Options, m *manifest.Manifest, mainPath string) {
 	sidecar := strings.TrimSuffix(mainPath, ".tar.gz") + ".manifest.json"
-	f, err := os.Create(sidecar)
+	tmp := sidecar + ".tmp"
+	f, err := os.Create(tmp)
 	if err != nil {
-		o.Log.Error("sidecar manifest: %v", "err", err)
+		o.Log.Error("sidecar manifest", "err", err)
 		return
 	}
-	defer f.Close()
 	if err := m.Encode(f); err != nil {
-		o.Log.Error("sidecar encode: %v", "err", err)
+		f.Close()
+		os.Remove(tmp)
+		o.Log.Error("sidecar encode", "err", err)
+		return
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		o.Log.Error("sidecar sync", "err", err)
+		return
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		o.Log.Error("sidecar close", "err", err)
+		return
+	}
+	if err := os.Rename(tmp, sidecar); err != nil {
+		os.Remove(tmp)
+		o.Log.Error("sidecar rename", "err", err)
+		return
+	}
+	if d, err := os.Open(filepath.Dir(sidecar)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 }
 

@@ -30,6 +30,12 @@ mimo-backup verify --src /media/chubuk/USB/mimo-backup-X.tar.gz
 # Восстановление (данные + секреты автоматически найдутся рядом)
 mimo-backup restore --src /media/chubuk/USB/mimo-backup-X.tar.gz
 
+# Слияние с существующими данными (ничего не удаляется, всё откатываемо)
+mimo-backup restore --src ... --merge --dry-run   # сначала план
+mimo-backup restore --src ... --merge             # конфликты: --on-conflict newer|archive|target|ask
+# БД mimocode.db сливается three-way по PRIMARY KEY; конфликты строк по
+# умолчанию остаются на цели (report-only); --db-policy table=theirs-wins|ours-wins|report-only
+
 # Только данные, секреты потом
 mimo-backup restore --src ... --skip-secrets
 
@@ -48,10 +54,13 @@ mimo-backup fix-nested --apply   # починить
 ## Важные правила
 
 - **Установка mimo не входит в архив.** `~/.mimocode` (бинарник + плагинные
-  `node_modules`), `~/.cache/mimocode` и `~/.config/mimocode/node_modules` —
-  машинно-зависимые: на новой машине mimo ставится заново (до или после
-  restore). Старые архивы эти пути содержат — restore их пропускает и пишет в
-  лог `пропущено машинно-зависимое`.
+  `node_modules`), `~/.cache/mimocode`, `~/.config/mimocode/node_modules` и
+  **проектные** `~/projects/*/.mimocode/node_modules` — машинно-зависимые
+  (нативные модули под платформу источника): на новой машине mimo ставится
+  заново (до или после restore). Остальное в проектных `.mimocode/`
+  (`package.json`, `plans/`, `skills/`, `mimocode.json`) переносится. Старые
+  архивы эти пути содержат — restore их пропускает и пишет в лог
+  `пропущено машинно-зависимое`.
 - Лента прогресса 0–100% с ETA (байты в tar); без TTY / `--no-progress` / `--quiet` —
   обычные периодические строки лога.
 - Имена архивов всегда содержат дату: `mimo-backup-<метка>-<ГГГГММДД-ЧЧММСС>…`;
@@ -66,6 +75,9 @@ mimo-backup fix-nested --apply   # починить
 - `installation_id` по умолчанию не восстанавливается (у каждой машины свой).
 - Откат работает только для последнего восстановления; его точка хранится в
   `~/.mimo-backup/generations/`. Перед откатом правки настроек сохраняются в
-  git-историю (`mimo-backup history`).
-- Коды выхода: 3 = mimo запущена, 4 = контрольные суммы, 5 = пароль/контейнер,
-  7 = нет поколения для отката.
+  git-историю (`mimo-backup history`). Прореженное поколение (`pruned`) откату
+  не подлежит; restore/rollback/cleanup держат flock — параллельный запуск
+  отклоняется.
+- Коды выхода: 1 = usage/чтение --passphrase-file, 2 = ошибка/конфликт отката,
+  3 = mimo запущена, 4 = контрольные суммы, 5 = пароль/повреждённый контейнер,
+  7 = нет поколения для отката. EOF в мастере = чистая отмена (exit 0).
