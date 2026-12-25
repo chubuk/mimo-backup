@@ -21,7 +21,7 @@ import (
 )
 
 // version is stamped at build time via -ldflags "-X main.version=X.Y.Z".
-var version = "1.3.1"
+var version = "1.3.2"
 
 const (
 	exitOK       = 0
@@ -60,6 +60,7 @@ func run(args []string) int {
 	quiet := fs.Bool("quiet", false, "только ошибки")
 	yes := fs.Bool("yes", false, "неинтерактивный режим")
 	noProgress := fs.Bool("no-progress", false, "без ленты прогресса")
+	showVersion := fs.Bool("version", false, "показать версию и выйти")
 	fs.Usage = usage
 	// Parse only leading flags.
 	var rest []string
@@ -80,6 +81,10 @@ func run(args []string) int {
 	}
 	if *quiet {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	}
+	if *showVersion {
+		fmt.Println("mimo-backup " + version)
+		return exitOK
 	}
 
 	if len(rest) == 0 {
@@ -168,7 +173,7 @@ func usage() {
 Флаги cleanup: [--home P] --keep N --all --yes
 Флаги fix-nested: [--home P] --apply --yes
 Флаги verify:  --src FILE [--quick|--full] [--secrets FILE] [--passphrase-file F]
-Общие:         --verbose --quiet --yes --no-progress (без ленты прогресса)
+Общие:         --verbose --quiet --yes --no-progress --version (без ленты прогресса)
 `)
 }
 

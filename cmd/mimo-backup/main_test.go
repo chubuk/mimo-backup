@@ -56,3 +56,23 @@ func TestUsageShowsNoProgress(t *testing.T) {
 		t.Fatalf("usage() does not mention --no-progress")
 	}
 }
+
+// The version flag must print the stamped version and exit cleanly.
+func TestVersionFlagPrintsAndExits(t *testing.T) {
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	code := run([]string{"--version"})
+	w.Close()
+	os.Stdout = old
+	out, _ := io.ReadAll(r)
+	if code != exitOK {
+		t.Fatalf("exit = %d, want %d", code, exitOK)
+	}
+	if !strings.Contains(string(out), version) {
+		t.Fatalf("output %q misses version %q", out, version)
+	}
+}

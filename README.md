@@ -27,7 +27,7 @@ deb-пакет собирается локально (CI собирает тол
 локальная сборка:
 
 ```bash
-sudo dpkg -i mimo-backup_1.3.1_amd64.deb
+sudo dpkg -i mimo-backup_1.3.2_amd64.deb
 ```
 
 ### macOS (pkg, Apple Silicon и Intel)
@@ -50,7 +50,7 @@ sudo installer -pkg mimo-backup-1.3.0-macos.pkg -target /
 Нужен Go 1.26+ (см. `go.mod`), внешних зависимостей нет:
 
 ```bash
-go build -ldflags="-s -w -X main.version=1.3.1" -o ~/.local/bin/mimo-backup ./cmd/mimo-backup
+go build -ldflags="-s -w -X main.version=1.3.2" -o ~/.local/bin/mimo-backup ./cmd/mimo-backup
 ```
 
 ## Быстрый старт
