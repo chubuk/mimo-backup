@@ -37,6 +37,8 @@ func buildFakeHome(t *testing.T) string {
 		}
 	}
 	write(".local/share/mimocode/mimocode.db", "FAKE-SQLITE-BYTES", 0o644)
+	write(".local/share/mimocode/mimocode.db-wal", "FAKE-WAL-BYTES", 0o644)
+	write(".local/share/mimocode/mimocode.db-shm", "FAKE-SHM-BYTES", 0o644)
 	write(".local/share/mimocode/auth.json", `{"mimo": {"key": "sk-secret-auth-1234567890"}}`, 0o600)
 	write(".local/share/mimocode/mimo-free-client", "free-client-token", 0o600)
 	write(".local/share/mimocode/installation_id", "uuid-1234", 0o644)
@@ -151,6 +153,8 @@ func TestEndToEndBackupRestore(t *testing.T) {
 	// Content checks (restore writes into <home>/X — no nested home/).
 	want := map[string]string{
 		".local/share/mimocode/mimocode.db":      "FAKE-SQLITE-BYTES",
+		".local/share/mimocode/mimocode.db-wal":  "FAKE-WAL-BYTES",
+		".local/share/mimocode/mimocode.db-shm":  "FAKE-SHM-BYTES",
 		".local/share/mimocode/memory/MEMORY.md": "# memory",
 		"projects/alpha/main.go":                 "package main",
 		"projects/alpha/node_modules/x/y.js":     "js",
@@ -1560,6 +1564,88 @@ func TestBackupSkipsProjectNodeModules(t *testing.T) {
 	}
 }
 
+// Merge must never ask about or write the DB trio (db, -wal, -shm), even
+// from a cold-copy archive: a foreign wal/shm beside the target's own db
+// corrupts it (incident 2026-12-25, "PRAGMA journal_mode = WAL").
+func TestMergeNeverTouchesDBTrio(t *testing.T) {
+	home := buildFakeHome(t)
+	dest := t.TempDir()
+	_, base := runBackup(t, home, dest, true, "abc12")
+
+	target := t.TempDir()
+	write := func(rel, content string) {
+		p := filepath.Join(target, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".local/share/mimocode/mimocode.db", "TARGET-DB")
+	write(".local/share/mimocode/mimocode.db-wal", "TARGET-WAL")
+	write(".local/share/mimocode/mimocode.db-shm", "TARGET-SHM")
+
+	// Ask policy: any conflict question about a DB entry fails the test;
+	// ordinary file conflicts answer "archive".
+	opts := mergeRestoreOpts(base, target, restore.PolicyAsk)
+	opts.AskConflict = func(p string) (string, error) {
+		if strings.Contains(p, "mimocode.db") {
+			t.Fatalf("merge asked about a DB trio entry: %s", p)
+		}
+		return "archive", nil
+	}
+	if err := restore.Restore(opts); err != nil {
+		t.Fatalf("merge restore: %v", err)
+	}
+	for rel, want := range map[string]string{
+		".local/share/mimocode/mimocode.db":     "TARGET-DB",
+		".local/share/mimocode/mimocode.db-wal": "TARGET-WAL",
+		".local/share/mimocode/mimocode.db-shm": "TARGET-SHM",
+	} {
+		b, err := os.ReadFile(filepath.Join(target, rel))
+		if err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		if string(b) != want {
+			t.Fatalf("%s = %q, want untouched %q", rel, b, want)
+		}
+	}
+	// Sanity: ordinary conflicts still follow the ask answers.
+	if b, _ := os.ReadFile(filepath.Join(target, ".local/share/mimocode/memory/MEMORY.md")); string(b) != "# memory" {
+		t.Fatalf("merge sanity: archive version not applied: %q", b)
+	}
+}
+
+// With --no-db-merge the skip of the DB trio must be said out loud: the
+// user opts out of the three-way merge and must know the sidecars were
+// not applied either.
+func TestMergeNoDBMergeWarns(t *testing.T) {
+	home := buildFakeHome(t)
+	dest := t.TempDir()
+	_, base := runBackup(t, home, dest, true, "abc12")
+
+	target := t.TempDir()
+	p := filepath.Join(target, ".local/share/mimocode/mimocode.db")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("TARGET-DB"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	opts := mergeRestoreOpts(base, target, restore.PolicyArchive)
+	opts.NoDBMerge = true
+	opts.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	if err := restore.Restore(opts); err != nil {
+		t.Fatalf("merge restore: %v", err)
+	}
+	if !strings.Contains(buf.String(), "--no-db-merge") {
+		t.Fatalf("expected a --no-db-merge warning, log:\n%s", buf.String())
+	}
+}
+
 // mergeRestoreOpts builds options for a merge restore of the base archive.
 func mergeRestoreOpts(base, target, onConflict string) restore.Options {
 	return restore.Options{
@@ -1721,7 +1807,7 @@ func TestMergeDryRunPlanOnly(t *testing.T) {
 	if !strings.Contains(logBuf.String(), "план слияния") {
 		t.Fatalf("no merge report: %s", logBuf.String())
 	}
-	if !strings.Contains(logBuf.String(), "БД пропущена") {
+	if !strings.Contains(logBuf.String(), "БД и её журналы") {
 		t.Fatalf("DB skip not reported: %s", logBuf.String())
 	}
 }

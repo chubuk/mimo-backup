@@ -82,17 +82,47 @@ func MergeDryRun(o Options, m *manifest.Manifest) error {
 	if err := ValidatePolicy(policy); err != nil {
 		return err
 	}
-	sess := &mergeSession{home: o.Home, policy: policy, rep: &mergeReport{}, ask: o.AskConflict}
+	sess := &mergeSession{home: o.Home, policy: policy, rep: &mergeReport{}, ask: o.AskConflict,
+		torn: tornSet(m), onVerifyMismatch: o.OnVerifyMismatch, log: o.Log}
 	if err := sess.stream(o, m); err != nil {
 		return err
 	}
 	sess.rep.printReport(o.Log, policy)
+	reportTornAndMismatches(o.Log, sess.tornSeen, sess.mismatchKept)
 	if sess.rep.DBDropped {
-		o.Log.Info("БД пропущена: mimocode.db не перезаписывается при слиянии файлов (three-way merge — отдельный режим)")
-		planDBMergeDryRun(o, m)
+		o.Log.Info("БД и её журналы (db, -wal, -shm) пропущены: файловое слияние их не трогает — базу сольёт three-way merge")
+		if o.NoDBMerge {
+			o.Log.Warn("three-way merge БД отключён (--no-db-merge): база останется локальной")
+		} else {
+			planDBMergeDryRun(o, m)
+		}
 	}
 	o.Log.Info("dry-run: слияние пропущено")
 	return nil
+}
+
+// tornSet builds the canonical-name lookup of the manifest's torn entries.
+func tornSet(m *manifest.Manifest) map[string]bool {
+	t := map[string]bool{}
+	for _, p := range m.Torn {
+		t[p] = true
+	}
+	return t
+}
+
+// reportTornAndMismatches logs the end-of-run counters for torn entries and
+// kept checksum mismatches. It uses the logger (not the progress bar): the
+// bar is a no-op in quiet mode and after Finish, and these warnings must
+// never be lost.
+func reportTornAndMismatches(log *slog.Logger, tornSeen, mismatchKept int) {
+	if tornSeen > 0 {
+		log.Warn("усечённые при бэкапе записи (torn) восстановлены как есть — их содержимое может быть неполным",
+			"count", tornSeen)
+	}
+	if mismatchKept > 0 {
+		log.Warn("файлы с несошедшейся checksum оставлены в версии из архива (см. отчёт выше)",
+			"count", mismatchKept)
+	}
 }
 
 func (r *mergeReport) printReport(log *slog.Logger, policy string) {
@@ -129,6 +159,13 @@ type mergeSession struct {
 	rec    *dirRecorder     // shared parent-dir bookkeeping
 	rep    *mergeReport
 	log    *slog.Logger
+	// torn paths from the manifest (canonical archive names); entries the
+	// backup caught mid-rewrite — they are written as-is with a warning.
+	torn     map[string]bool
+	tornSeen int
+	// onVerifyMismatch decides non-torn checksum mismatches (nil = abort).
+	onVerifyMismatch func(path, want, got string) (bool, error)
+	mismatchKept     int
 }
 
 // MergeRestore applies the archive per merge policy into a fresh generation.
@@ -152,13 +189,18 @@ func MergeRestore(o Options, m *manifest.Manifest, g *gens.Generation) error {
 		home: o.Home, policy: policy, ask: o.AskConflict,
 		g: g, jr: jr, rec: &dirRecorder{journal: jr, base: o.Home, seen: map[string]bool{}},
 		rep: &mergeReport{}, log: o.Log,
+		torn: tornSet(m), onVerifyMismatch: o.OnVerifyMismatch,
 	}
 	if err := sess.stream(o, m); err != nil {
 		return err
 	}
 	sess.rep.printReport(o.Log, policy)
+	reportTornAndMismatches(o.Log, sess.tornSeen, sess.mismatchKept)
 	if sess.rep.DBDropped {
-		o.Log.Info("БД пропущена: mimocode.db не перезаписывается при слиянии файлов")
+		o.Log.Info("БД и её журналы (db, -wal, -shm) пропущены: файловое слияние их не трогает — базу сольёт three-way merge")
+		if o.NoDBMerge {
+			o.Log.Warn("three-way merge БД отключён (--no-db-merge): wal/shm из архива не применялись, база останется локальной")
+		}
 	}
 	return nil
 }
@@ -226,7 +268,9 @@ func (s *mergeSession) stream(o Options, m *manifest.Manifest) error {
 			s.rep.Skipped = append(s.rep.Skipped, rel)
 			continue
 		}
-		if isDBSnapshot(m, hdr.Name) {
+		// Canonical name, not the raw tar entry: "home/./x" cleans to "x" on
+		// extraction, and the guard must not be escapable the same way.
+		if isDBTrio(m, archiveName(rel)) {
 			s.rep.DBDropped = true
 			continue
 		}
@@ -284,7 +328,7 @@ func checkMergeCompleteness(o Options, m *manifest.Manifest, rep *mergeReport) e
 		if seen[e.Path] {
 			continue
 		}
-		if skipEntry(e.Path, m, o) || isDBSnapshot(m, e.Path) {
+		if skipEntry(e.Path, m, o) || isDBTrio(m, e.Path) {
 			continue
 		}
 		missing = append(missing, e.Path)
@@ -493,6 +537,14 @@ func targetMtimeOf(fi os.FileInfo) *time.Time {
 // protocol (intent before creation, hash after the write).
 func (s *mergeSession) writeNew(o Options, m *manifest.Manifest, rel, rawName string, bar *ui.Bar, tr *tar.Reader, want manifest.FileEntry, listed bool) error {
 	s.rep.Write = append(s.rep.Write, rel)
+	arch := archiveName(rel)
+	if s.torn[arch] {
+		// The backup caught this file mid-rewrite: the entry carries the
+		// short read zero-padded to the walked size. It is restored as-is —
+		// warn through the logger, the progress bar drops quiet/finished output.
+		s.tornSeen++
+		s.log.Warn("файл усечён при бэкапе (torn) — восстановлен с нулевой набивкой", "path", rel)
+	}
 	if s.g == nil {
 		// Dry-run: drain the entry so the stream stays consistent.
 		n, err := io.Copy(io.Discard, tr)
@@ -527,6 +579,25 @@ func (s *mergeSession) writeNew(o Options, m *manifest.Manifest, rel, rawName st
 		return err
 	}
 	if listed && want.SHA256 != "" && sum != want.SHA256 {
+		if s.torn[arch] {
+			// Old-archive torn entry: the pad was not hashed at backup time,
+			// so a mismatch is the documented torn behavior, not corruption.
+			return nil
+		}
+		if s.onVerifyMismatch != nil {
+			// The file is already on disk and journaled: "skip" means "keep
+			// the just-written archive version" (recorded in the report).
+			keep, hErr := s.onVerifyMismatch(rawName, want.SHA256, sum)
+			if hErr != nil {
+				return hErr
+			}
+			if keep {
+				s.mismatchKept++
+				s.log.Warn("checksum не совпала — оставлена записанная версия из архива",
+					"path", rel, "want", want.SHA256, "got", sum)
+				return nil
+			}
+		}
 		return fmt.Errorf("%w: %s (ожидался %s, получен %s)", ErrVerify, rawName, want.SHA256, sum)
 	}
 	return nil
@@ -605,6 +676,23 @@ func isDBSnapshot(m *manifest.Manifest, name string) bool {
 		return true
 	}
 	return name == "home/.local/share/mimocode/mimocode.db"
+}
+
+// isDBTrio reports whether an archive entry belongs to the mimocode DB trio
+// (db, -wal, -shm). In merge mode the three-way DB merge owns all three: the
+// file pass must never write or ask about them — a foreign -wal/-shm applied
+// beside the target's own db corrupts the database (incident 2026-12-25:
+// "PRAGMA journal_mode = WAL" after a merge restore from a cold-copy archive).
+func isDBTrio(m *manifest.Manifest, name string) bool {
+	if isDBSnapshot(m, name) {
+		return true
+	}
+	for _, p := range []string{m.DB.ArchivePath, "home/.local/share/mimocode/mimocode.db"} {
+		if p != "" && (name == p+"-wal" || name == p+"-shm") {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeSecretDecision applies the conflict policy to a differing secrets

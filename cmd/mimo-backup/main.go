@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -21,7 +22,7 @@ import (
 )
 
 // version is stamped at build time via -ldflags "-X main.version=X.Y.Z".
-var version = "1.3.2"
+var version = "1.3.3"
 
 const (
 	exitOK       = 0
@@ -1031,6 +1032,20 @@ func wizardBackup(u *ui.UI, log *slog.Logger) int {
 	return exitOK
 }
 
+// looksSealed reports whether src is a .mimosec container (8-byte magic).
+func looksSealed(src string) bool {
+	f, err := os.Open(src)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var head [8]byte
+	if _, err := io.ReadFull(f, head[:]); err != nil {
+		return false
+	}
+	return secbox.LooksEncrypted(head[:])
+}
+
 func wizardRestore(u *ui.UI, log *slog.Logger, action string, archives []ui.ArchiveInfo) int {
 	var mains []ui.ArchiveInfo
 	for _, a := range archives {
@@ -1105,10 +1120,50 @@ func wizardRestore(u *ui.UI, log *slog.Logger, action string, archives []ui.Arch
 		}
 		return u.ReadPasswordOnce()
 	}
+	// Non-torn checksum mismatch: the file is already written and journaled,
+	// so "skip" keeps the just-written archive version (logged and counted).
+	// Torn entries never reach this hook — they restore as-is with a warning.
+	skipAllMismatches := false
+	o.OnVerifyMismatch = func(path, want, got string) (bool, error) {
+		if skipAllMismatches {
+			return true, nil
+		}
+		idx, err := u.Choose("Checksum не совпала: "+path, []string{
+			"Пропустить (оставить записанную версию из архива)",
+			"Так для всех остальных несовпадений",
+			"Прервать восстановление",
+		}, 0)
+		if err != nil {
+			return false, err
+		}
+		switch idx {
+		case 0:
+			return true, nil
+		case 1:
+			skipAllMismatches = true
+			return true, nil
+		}
+		return false, fmt.Errorf("прервано пользователем на %s (checksum %s ≠ %s)", path, want, got)
+	}
 
 	if action == "verify" {
 		o.Quick = true
-		return mapErr(restore.Verify(o), log)
+		if err := restore.Verify(o); err != nil {
+			return mapErr(err, log)
+		}
+		// Sealed containers already take the full per-entry path inside
+		// Verify — offering it again would read the container twice.
+		if !looksSealed(src) {
+			ok, err := u.Confirm("Прогнать полную проверку каждого файла? Архив читается целиком ещё раз (~1-2 мин)", false)
+			if err != nil {
+				return askExit(log, err)
+			}
+			if ok {
+				o.Quick, o.Full = false, true
+				return mapErr(restore.Verify(o), log)
+			}
+		}
+		return exitOK
 	}
 
 	withSecrets, err := u.Confirm("Восстанавливать секреты?", true)

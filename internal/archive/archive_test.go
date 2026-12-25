@@ -3,6 +3,8 @@ package archive
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"os"
 	"path/filepath"
@@ -133,6 +135,13 @@ func TestAddFileShortReadPads(t *testing.T) {
 	if sha == "" {
 		t.Fatalf("empty sha")
 	}
+	// The zero pad is part of the tar bytes the manifest hash is checked
+	// against on restore: it must be hashed too, or torn entries can never
+	// verify (incident 2026-12-25).
+	wantSum := sha256.Sum256(append([]byte("0123456789"), make([]byte, 90)...))
+	if sha != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("torn sha does not cover the zero pad")
+	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -147,6 +156,14 @@ func TestAddFileShortReadPads(t *testing.T) {
 	}
 	if hdr.Size != 100 {
 		t.Fatalf("size = %d, want 100 (zero-padded)", hdr.Size)
+	}
+	body, err := io.ReadAll(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sha256.Sum256(body)
+	if hex.EncodeToString(got[:]) != sha {
+		t.Fatalf("tar entry bytes do not match the manifest sha")
 	}
 }
 

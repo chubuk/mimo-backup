@@ -69,7 +69,10 @@ func (w *Writer) AddFile(path string, r io.Reader, size int64, mode fs.FileMode,
 	if n < size {
 		torn = true
 		pad := size - n
-		if _, err := io.CopyBuffer(w.tw, io.LimitReader(zeroReader{}, pad), w.buf); err != nil {
+		// The pad is part of the bytes the manifest hash will be checked
+		// against on restore, so it must go through the hash writer too —
+		// otherwise torn entries can never verify (manifest sha ≠ tar bytes).
+		if _, err := io.CopyBuffer(io.MultiWriter(w.tw, h), io.LimitReader(zeroReader{}, pad), w.buf); err != nil {
 			return "", true, fmt.Errorf("pad %s: %w", path, err)
 		}
 	}

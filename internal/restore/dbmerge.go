@@ -695,6 +695,16 @@ func runDBMerge(o Options, m *manifest.Manifest, g *gens.Generation) error {
 	ours := filepath.Join(o.Home, filepath.FromSlash(rel))
 	log := o.Log
 
+	// A DB torn at backup time (mid-rewrite) carries a zero-padded tail: the
+	// size check below would pass but sqlite would see garbage. Refuse early
+	// with a clear message — the target DB stays untouched.
+	for _, t := range m.Torn {
+		if t == m.DB.ArchivePath {
+			log.Warn("БД в архиве усечена при бэкапе (torn) — трёхстороннее слияние пропущено, целевая БД не тронута")
+			return nil
+		}
+	}
+
 	var cleanup []string
 	defer func() {
 		for _, p := range cleanup {
@@ -716,8 +726,19 @@ func runDBMerge(o Options, m *manifest.Manifest, g *gens.Generation) error {
 	result := theirs + ".merged"
 	cleanup = append(cleanup, result)
 
+	// Snapshot ours (+ sidecars) before any sqlite driver touches it:
+	// modernc.org/sqlite deletes a closed database's -wal/-shm when its
+	// header turns out invalid — and the target's own sidecars must never
+	// be deleted by a failed probe (the wal may hold committed rows). The
+	// originals are only ever moved by the displace step below.
+	snapDir, snap, err := snapshotOurs(ours)
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(snapDir)
+
 	opts := dbMergeOptions{
-		Theirs: theirs, Ours: ours, Base: gens.LatestDisplacedOf(o.Home, rel),
+		Theirs: theirs, Ours: snap, Base: gens.LatestDisplacedOf(o.Home, rel),
 		Result: result, Policies: o.DBPolicies, Default: DBReportOnly,
 	}
 	rep, err := mergeDB(opts)
@@ -755,6 +776,53 @@ func runDBMerge(o Options, m *manifest.Manifest, g *gens.Generation) error {
 		return err
 	}
 	return jr.RecordWritten(gens.ExtractedEntry{Path: rel, Type: "file", SHA256: sum})
+}
+
+// snapshotOurs copies ours (+ its -wal/-shm when present) into a temp
+// directory next to it and returns (dir, snapshot db path). The merge reads
+// the frozen copy — mimo is stopped (process gate), so the copy is
+// consistent with what a direct read would have seen.
+func snapshotOurs(ours string) (string, string, error) {
+	dir, err := os.MkdirTemp(filepath.Dir(ours), ".db-ours-*.snap")
+	if err != nil {
+		return "", "", err
+	}
+	snap := filepath.Join(dir, "db.sqlite")
+	if err := copyFileSync(ours, snap); err != nil {
+		os.RemoveAll(dir)
+		return "", "", err
+	}
+	for _, suf := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(ours + suf); err != nil {
+			continue
+		}
+		if err := copyFileSync(ours+suf, snap+suf); err != nil {
+			os.RemoveAll(dir)
+			return "", "", err
+		}
+	}
+	return dir, snap, nil
+}
+
+func copyFileSync(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // writeDBFromArchive restores the archive's DB on a machine that has none.

@@ -265,12 +265,26 @@ func Rollback(o RollbackOptions) error {
 	// The target's version each overwritten path held before the merge —
 	// moved back over whatever the merge wrote.
 	if len(displaced) > 0 {
+		// Stale-DB-sidecar guard (incident 2026-12-25): a merge that displaced
+		// the target's mimocode.db-wal/-shm but NOT the db itself leaves those
+		// sidecars describing a pre-restore db state. Moving them back beside
+		// the current db re-breaks mimo ("PRAGMA journal_mode = WAL"). A trio
+		// displaced together (three-way DB merge) stays consistent and is
+		// restored as a whole.
+		const dbRel = ".local/share/mimocode/mimocode.db"
+		_, dbSheltered := displaced[dbRel]
 		rels := make([]string, 0, len(displaced))
 		for rel := range displaced {
 			rels = append(rels, rel)
 		}
 		sort.Strings(rels)
+		restored := 0
 		for _, rel := range rels {
+			if !dbSheltered && (rel == dbRel+"-wal" || rel == dbRel+"-shm") {
+				o.Log.Warn("осиротевший журнал БД не возвращается: рядом с текущей mimocode.db он разорвал бы её состояние (инцидент 2026-12-25); при необходимости верните вручную из displaced поколения",
+					"path", rel)
+				continue
+			}
 			src := g.DisplacedPath(rel)
 			if _, err := os.Lstat(src); err != nil {
 				return fmt.Errorf("страховка потеряна для %s: %w", rel, err)
@@ -279,8 +293,9 @@ func Rollback(o RollbackOptions) error {
 			if err := gens.MoveTree(src, dst); err != nil {
 				return fmt.Errorf("возврат %s: %w", rel, err)
 			}
+			restored++
 		}
-		o.Log.Info("исходные версии возвращены", "count", len(rels))
+		o.Log.Info("исходные версии возвращены", "count", restored)
 	}
 
 	// --- put the displaced trees back -----------------------------------

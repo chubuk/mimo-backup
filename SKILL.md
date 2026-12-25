@@ -35,6 +35,9 @@ mimo-backup restore --src ... --merge --dry-run   # сначала план
 mimo-backup restore --src ... --merge             # конфликты: --on-conflict newer|archive|target|ask
 # БД mimocode.db сливается three-way по PRIMARY KEY; конфликты строк по
 # умолчанию остаются на цели (report-only); --db-policy table=theirs-wins|ours-wins|report-only
+# Журналы базы (db-wal/-shm) при слиянии НЕ восстанавливаются и НЕ спрашиваются:
+# three-way merge подменяет трио db+wal+shm атомарно. Ответ «взять из архива»
+# на вопрос про wal/shm (старые версии) ломал запуск mimo.
 
 # Только данные, секреты потом
 mimo-backup restore --src ... --skip-secrets
@@ -77,7 +80,9 @@ mimo-backup fix-nested --apply   # починить
   `~/.mimo-backup/generations/`. Перед откатом правки настроек сохраняются в
   git-историю (`mimo-backup history`). Прореженное поколение (`pruned`) откату
   не подлежит; restore/rollback/cleanup держат flock — параллельный запуск
-  отклоняется.
+  отклоняется. FAILED-поколение, displaced которого содержит старые
+  `mimocode.db-wal/-shm` без самой БД, откатывать не следует — с 1.3.3
+  rollback пропускает такие «осиротевшие» журналы с предупреждением.
 - Коды выхода: 1 = usage/чтение --passphrase-file, 2 = ошибка/конфликт отката,
   3 = mimo запущена, 4 = контрольные суммы, 5 = пароль/повреждённый контейнер,
   7 = нет поколения для отката. EOF в мастере = чистая отмена (exit 0).

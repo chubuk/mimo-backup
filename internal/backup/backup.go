@@ -455,6 +455,14 @@ func isTransient(arch, name string) bool {
 	if strings.Contains(arch, "/storage/migration") {
 		return true
 	}
+	// Git's commit/merge/tag message drafts are rewritten by every git
+	// operation; one shrinking mid-backup tears its entry (torn[]) on nearly
+	// every run for zero archival value — git recreates them on demand.
+	if strings.HasSuffix(arch, "/.git/COMMIT_EDITMSG") ||
+		strings.HasSuffix(arch, "/.git/MERGE_MSG") ||
+		strings.HasSuffix(arch, "/.git/TAG_EDITMSG") {
+		return true
+	}
 	// MiMoCode logs are host-specific noise: useless on another machine.
 	if arch == "home/.local/share/mimocode/log" || strings.HasPrefix(arch, "home/.local/share/mimocode/log/") {
 		return true

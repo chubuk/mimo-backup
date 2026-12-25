@@ -27,8 +27,8 @@ deb собирает CI по тегам `deb-*`/`v*` (ассеты в релиз
 вариант — без CI:
 
 ```bash
-scripts/build-deb.sh 1.3.2        # соберёт .deb + сырые бинарники в dist/
-sudo dpkg -i mimo-backup_1.3.2_amd64.deb
+scripts/build-deb.sh 1.3.3        # соберёт .deb + сырые бинарники в dist/
+sudo dpkg -i mimo-backup_1.3.3_amd64.deb
 ```
 
 ### macOS (pkg, Apple Silicon и Intel)
@@ -51,7 +51,7 @@ sudo installer -pkg mimo-backup-1.3.0-macos.pkg -target /
 Нужен Go 1.26+ (см. `go.mod`), внешних зависимостей нет:
 
 ```bash
-go build -ldflags="-s -w -X main.version=1.3.2" -o ~/.local/bin/mimo-backup ./cmd/mimo-backup
+go build -ldflags="-s -w -X main.version=1.3.3" -o ~/.local/bin/mimo-backup ./cmd/mimo-backup
 ```
 
 ## Быстрый старт
@@ -74,6 +74,8 @@ mimo-backup restore --src ...tar.gz --merge --dry-run   # сначала пла�
 mimo-backup restore --src ...tar.gz --merge             # конфликты: newer|archive|target|ask
 # БД mimocode.db сливается three-way по PRIMARY KEY (конфликты строк по
 # умолчанию остаются на цели и попадают в отчёт; --db-policy table=policy).
+# Журналы базы (mimocode.db-wal/-shm) при слиянии не восстанавливаются и не
+# спрашиваются — их атомарно подменяет three-way merge.
 ```
 
 > **Важно:** установка mimo (`~/.mimocode`), её кеш (`~/.cache/mimocode`) и
@@ -86,6 +88,14 @@ mimo-backup restore --src ...tar.gz --merge             # конфликты: ne
 а архивы 1.3.0 — любой более поздней версией. Формат манифеста
 (`schema_version`) не менялся; поколений до 1.3.0 не имеют флага `pruned` —
 их второй откат откладывается как и раньше.
+
+> **Не откатывайте «упавшее» (failed) поколение с журналом БД вручную старой
+> версией инструмента:** если restore прервался после того, как displaced
+> забрал старые `mimocode.db-wal/-shm`, возврат этих файлов рядом с базой,
+> которая с тех пор обновлялась, снова ломает mimo (`PRAGMA journal_mode =
+> WAL`). С 1.3.3 rollback сам пропускает осиротевшие журналы с
+> предупреждением; согласованная тройка (db + журналы displaced вместе)
+> возвращается целиком.
 
 ## Команды
 

@@ -59,6 +59,13 @@ type Options struct {
 	// AskConflict is consulted per conflict under the ask policy; answers
 	// "archive"|"target"|"archive-all"|"target-all"|"abort".
 	AskConflict func(path string) (string, error)
+	// OnVerifyMismatch decides a non-torn per-file checksum mismatch after
+	// the file has been written (it is already on disk and journaled, so
+	// "keep" only means "leave the just-written archive version"; the fact
+	// is logged and counted). nil or an error answer = hard abort (the
+	// default for non-interactive runs). Torn entries never consult it:
+	// they are restored as-is with a warning.
+	OnVerifyMismatch func(path, want, got string) (bool, error)
 	// ChooseMode is asked when the target holds data and neither --merge
 	// nor --force was given (interactive runs). Answers:
 	// "merge"|"replace"|"abort".
@@ -461,6 +468,13 @@ func extract(o Options, m *manifest.Manifest, g *gens.Generation, verifyOnly boo
 	for _, e := range m.Files {
 		byPath[e.Path] = e
 	}
+	// Torn entries were caught mid-rewrite by the backup: they restore
+	// as-is (zero-padded) with a warning, never a hard failure.
+	torn := map[string]bool{}
+	for _, p := range m.Torn {
+		torn[p] = true
+	}
+	tornSeen, mismatchKept := 0, 0
 
 	h := sha256.New()
 	buf := make([]byte, archive.BufSize)
@@ -615,19 +629,42 @@ func extract(o Options, m *manifest.Manifest, g *gens.Generation, verifyOnly boo
 					return err
 				}
 			}
-			want, ok := byPath[hdr.Name]
-			if ok && want.Type == "file" {
-				if sum != want.SHA256 {
-					err = fmt.Errorf("%w: %s (ожидался %s, получен %s)", ErrVerify, hdr.Name, want.SHA256, sum)
-					return err
+			// Canonical name: manifest paths and torn[] are canonical, and a
+			// raw "home/./x" tar entry cleans to the same target path.
+			archName := archiveName(rel)
+			if torn[archName] {
+				tornSeen++
+				o.Log.Warn("файл усечён при бэкапе (torn) — восстановлен с нулевой набивкой", "path", rel)
+			}
+			want, ok := byPath[archName]
+			if ok && want.Type == "file" && sum != want.SHA256 && !torn[archName] {
+				if !verifyOnly && o.OnVerifyMismatch != nil {
+					keep, hErr := o.OnVerifyMismatch(hdr.Name, want.SHA256, sum)
+					if hErr != nil {
+						err = hErr
+						return err
+					}
+					if keep {
+						mismatchKept++
+						o.Log.Warn("checksum не совпала — оставлена записанная версия из архива",
+							"path", rel, "want", want.SHA256, "got", sum)
+						_ = n
+						bar.NextFile()
+						continue
+					}
 				}
-			} else if !ok && !verifyOnly {
+				err = fmt.Errorf("%w: %s (ожидался %s, получен %s)", ErrVerify, hdr.Name, want.SHA256, sum)
+				return err
+			}
+			if !ok && !verifyOnly {
 				bar.Log("файл не значится в манифесте: " + hdr.Name)
 			}
 			_ = n
 			bar.NextFile()
 		}
 	}
+
+	reportTornAndMismatches(o.Log, tornSeen, mismatchKept)
 
 	// Manifest completeness: every entry must have been seen.
 	// Entries intentionally skipped by restore policy don't count as missing,

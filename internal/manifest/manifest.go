@@ -97,7 +97,7 @@ type FileEntry struct {
 func New() *Manifest {
 	return &Manifest{
 		SchemaVersion: SchemaVersion,
-		Tool:          Tool{Name: "mimo-backup", Version: "1.3.2"},
+		Tool:          Tool{Name: "mimo-backup", Version: "1.3.3"},
 		CreatedAt:     time.Now().UTC(),
 		SecretPaths:   []string{},
 		RedactedPaths: []string{},
